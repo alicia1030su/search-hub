@@ -5,7 +5,7 @@ import { HttpWebpageService } from "../../packages/mcp/src/http-client.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
-type ToolContext = { http?: { authInfo?: { scopes?: string[] } } };
+type ToolContext = { signal?: AbortSignal; http?: { authInfo?: { scopes?: string[] }; req?: { signal?: AbortSignal } } };
 type ToolHandler = (args: unknown, context: ToolContext) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
 
 function register(deps: Partial<McpDeps> = {}) {
@@ -20,7 +20,10 @@ function register(deps: Partial<McpDeps> = {}) {
     ...deps,
   });
   return {
-    call: (args: unknown, scopes = ["search"]) => tools.get("fetch_webpage")!(args, { http: { authInfo: { scopes } } }),
+    call: (args: unknown, scopes = ["search"], signal?: AbortSignal) => tools.get("fetch_webpage")!(args, {
+      http: { authInfo: { scopes }, ...(signal ? { req: { signal } } : {}) },
+    }),
+    callTool: (name: string, args: unknown, context: ToolContext) => tools.get(name)!(args, context),
   };
 }
 
@@ -120,6 +123,51 @@ describe("MCP fetch_webpage", () => {
     expect(read).toHaveBeenCalledWith("https://example.com/", { maxContentChars: 100 });
     expect(response.isError).toBeFalsy();
     expect(JSON.parse(response.content[0]!.text)).toEqual(result);
+  });
+
+  it("forwards the HTTP request cancellation signal to webpage reads", async () => {
+    const controller = new AbortController();
+    const read = vi.fn(async () => result);
+    await register({ webpage: { read } }).call({ url: "https://example.com/" }, ["search"], controller.signal);
+    expect(read).toHaveBeenCalledWith("https://example.com/", { maxContentChars: undefined, signal: controller.signal });
+  });
+
+  it("forwards the stdio context cancellation signal to webpage reads", async () => {
+    const controller = new AbortController();
+    const read = vi.fn(async () => result);
+    await register({ webpage: { read } }).callTool("fetch_webpage", { url: "https://example.com/" }, {
+      signal: controller.signal,
+      http: { authInfo: { scopes: ["search"] } },
+    });
+    expect(read).toHaveBeenCalledWith("https://example.com/", { maxContentChars: undefined, signal: controller.signal });
+  });
+
+  it("forwards the HTTP request cancellation signal to search calls", async () => {
+    const controller = new AbortController();
+    const execute = vi.fn(async () => ({
+      taskId: "task_1",
+      query: "q",
+      status: "completed" as const,
+      mode: "rrf" as const,
+      results: [],
+      errors: [],
+      failedSources: [],
+      stats: {
+        rawCount: 0,
+        dedupedCount: 0,
+        fusedCount: 0,
+        providers: [],
+        timing: { totalMs: 1, fanoutMs: 1, fusionMs: 0 },
+        rerankApplied: false,
+        embeddingApplied: false,
+        summaryApplied: false,
+        partial: false,
+      },
+    }));
+    await register({ search: { execute } }).callTool("search_web", { query: "q" }, {
+      http: { authInfo: { scopes: ["search"] }, req: { signal: controller.signal } },
+    });
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ query: "q" }), { signal: controller.signal });
   });
 
   it("marks unavailable pages as tool errors while preserving reasonCode", async () => {

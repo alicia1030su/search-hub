@@ -91,4 +91,47 @@ describe("model stage absolute deadline", () => {
     expect(rerank).not.toHaveBeenCalled();
     expect(acquisitions).toBe(2);
   });
+
+  it("aborts a slow model when the permit is granted immediately", async () => {
+    vi.useFakeTimers();
+    let modelSignal: AbortSignal | undefined;
+    const rerank = vi.fn(async (
+      _query: string,
+      _documents: Array<{ id: string; text: string }>,
+      _topK: number | undefined,
+      signal?: AbortSignal,
+    ) => {
+      modelSignal = signal;
+      return await new Promise<{ modelId: string; results: Array<{ id: string; score: number }> }>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("model timeout")), { once: true });
+      });
+    });
+    const service = new SearchService({
+      db: {},
+      providers: { runtimesFor: () => [runtime()], credentialVersion: () => "v1", redactProviderMessage: (_id: string, message: string) => message },
+      models: {
+        findDefault: (kind: string) => kind === "rerank" ? { id: "mdl_rerank", modelId: "rerank" } : null,
+        resolveConfig: () => ({ id: "mdl_rerank", modelId: "rerank", baseUrl: "https://model.invalid", params: {}, updatedAt: "2026-01-01T00:00:00.000Z" }),
+        rerankModel: () => ({ rerank }),
+      },
+      settings: { get: () => ({ defaults: { mode: "basic", limit: 20, timeoutMs: 15_000 }, cache: { enabled: false, ttlSeconds: 0 } }) },
+      fetch: unusedFetch,
+      logger: { warn: () => undefined },
+      health: { blockedProviders: () => new Map() },
+      cache: {},
+      resourceSlots: { acquire: async () => () => undefined },
+    } as unknown as SearchServiceDeps);
+
+    const pending = service.execute(
+      { query: "slow model", mode: "rerank", limit: 5, timeoutMs: 100, skipCache: true },
+      { evaluate: true },
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const response = await pending;
+
+    expect(response.status).toBe("failed");
+    expect(response.errors.some((error) => error.code === "timeout")).toBe(true);
+    expect(rerank).toHaveBeenCalledTimes(1);
+    expect(modelSignal?.aborted).toBe(true);
+  });
 });

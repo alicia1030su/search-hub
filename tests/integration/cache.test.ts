@@ -226,9 +226,11 @@ describe("persistent cache", () => {
     const both = await search(harness, { query: "provider isolation", providers: [one, two] });
     expect((both.body as unknown as CachedBody).stats.cached).toBeUndefined();
 
-    // Same set, different order ⇒ same logical request ⇒ hit.
+    // Explicit provider order affects polling and final ordering, so the
+    // reversed request must not reuse the forward request's cache entry.
     const reversed = await search(harness, { query: "provider isolation", providers: [two, one] });
-    expect((reversed.body as unknown as CachedBody).stats.cached).toBe(true);
+    expect((reversed.body as unknown as CachedBody).stats.cached).toBeUndefined();
+    expect(cacheEntryCount(harness.ctx.db)).toBe(3);
   });
 
   it("T05 modes are isolated", async () => {
@@ -337,7 +339,7 @@ describe("persistent cache", () => {
     );
     setTimeout(() => controller.abort(new Error("cancelled by user")), 120);
     const response = await running;
-    expect(response.status).toBe("failed");
+    expect(response.status).toBe("cancelled");
     expect(cacheEntryCount(harness.ctx.db)).toBe(0);
     expect(harness.ctx.health.blockedProviders().has(providerId)).toBe(false);
   });

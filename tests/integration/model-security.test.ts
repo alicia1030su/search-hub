@@ -781,7 +781,7 @@ describe("custom-http declarative mapping (self-hosted endpoints)", () => {
     });
     expect(created.statusCode).toBe(200);
     const providerId = await addProvider();
-    const baseline = await search({ providers: [providerId], mode: "basic" });
+    const baseline = await search({ providers: [providerId], mode: "basic", limit: 100 });
     const fusedOrder = baseline.body.results.map((result) => result.url);
     const searched = await search({ providers: [providerId], mode: "rerank", rerank: true });
     expect(searched.statusCode).toBe(200);
@@ -868,7 +868,7 @@ describe("rerank response mapping", () => {
     expect(created.statusCode).toBe(200);
     const providerId = await addProvider();
 
-    const baseline = await search({ providers: [providerId], mode: "basic" });
+    const baseline = await search({ providers: [providerId], mode: "basic", limit: 100 });
     expect(baseline.statusCode).toBe(200);
     const fusedOrder = baseline.body.results.map((result) => result.url);
     expect(fusedOrder.length).toBeGreaterThan(2);

@@ -207,6 +207,43 @@ describe("search service quality regressions", () => {
     expect(response.degradations).toContainEqual({ stage: "rerank", reason: "model_not_configured" });
   });
 
+  it("does not add rerank to an explicit embedding mode", async () => {
+    const provider = runtime("explicit-embedding", async () => ({
+      results: [{ title: "Semantic", url: "https://example.com/semantic", snippet: "body" }],
+    }));
+    const embedding = {
+      config: { modelId: "fake-embedding" },
+      embed: async (texts: string[]) => ({
+        vectors: texts.map(() => [1, 0]),
+        modelId: "fake-embedding",
+        dimensions: 2,
+      }),
+    };
+    const rerank = {
+      config: { modelId: "fake-rerank" },
+      rerank: vi.fn(async (_query: string, documents: Array<{ id: string }>) => ({
+        modelId: "fake-rerank",
+        results: documents.map((document) => ({ id: document.id, score: 1 })),
+      })),
+    };
+    const service = serviceWith({
+      findDefault: (kind: string) => kind === "embedding" ? embedding.config : kind === "rerank" ? rerank.config : null,
+      embeddingModel: () => embedding,
+      rerankModel: () => rerank,
+      resolveConfig: () => null,
+    }, [provider]);
+
+    const response = await service.execute(
+      { query: "model security chain", mode: "embedding", limit: 5, skipCache: true },
+      { evaluate: true },
+    );
+
+    expect(response.stats.embeddingApplied).toBe(true);
+    expect(response.stats.rerankApplied).toBe(false);
+    expect(response.stats.degraded).toBeUndefined();
+    expect(rerank.rerank).not.toHaveBeenCalled();
+  });
+
   it("emits service-level meta, provider, status and terminal events", async () => {
     const provider = runtime("events", async () => ({
       results: [{ title: "Event", url: "https://example.com/event", snippet: "event body" }],

@@ -76,6 +76,26 @@ describe("search event stream", () => {
     handle.stream.destroy();
   });
 
+  it("aborts the in-flight search when the consumer destroys the stream", async () => {
+    let signal: AbortSignal | undefined;
+    const execute = vi.fn((_request: SearchRequest, options: { signal?: AbortSignal }) => {
+      signal = options.signal;
+      return new Promise<SearchResponse>((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () => reject(new Error("client disconnected")), { once: true });
+      });
+    });
+    const handle = startSearchStream(
+      { execute } as unknown as Pick<SearchService, "execute">,
+      { request, actor: "test", format: "ndjson" },
+    );
+
+    handle.stream.destroy();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(signal?.aborted).toBe(true);
+    expect(handle.stream.destroyed).toBe(true);
+  });
+
   it("emits one canonical SSE cancellation terminal when onEvent reports cancellation", async () => {
     const execute = vi.fn(async (_request: SearchRequest, options: ExecuteOptions) => {
       options?.onEvent?.({ type: "meta", data: { taskId: "task-stream" } });

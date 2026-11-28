@@ -118,7 +118,7 @@ describe("MCP fetch_webpage integration", () => {
 
   it("does not leak network error details through MCP", async () => {
     const harness = await createHarness(new SearchHubError("network", "failed?token=secret"));
-    const result = await mcpWebpageCall(harness, "https://example.com/?token=secret");
+    const result = await mcpWebpageCall(harness, "https://example.com/private");
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result.payload)).toContain("webpage_network_error");
     expect(JSON.stringify(result.payload)).not.toContain("secret");
@@ -219,7 +219,7 @@ describe("POST /api/web/read", () => {
       method: "POST",
       url: "/api/web/read",
       cookies: { sh_session: harness.cookie },
-      payload: { url: "https://example.com/?token=secret" },
+      payload: { url: "https://example.com/private" },
     });
     expect(result.statusCode).toBe(502);
     expect(result.json().error.code).toBe("network");

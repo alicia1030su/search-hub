@@ -2,12 +2,19 @@ import { describe, expect, it } from "vitest";
 import { routeSearchStrategy } from "@search-hub/core";
 
 describe("automatic strategy routing", () => {
-  it("selects Fast for exact URL navigation", () => {
-    expect(routeSearchStrategy({ query: "https://example.com/docs" })).toMatchObject({
+  it("selects Fast for exact URL navigation and explains every considered rule", () => {
+    const decision = routeSearchStrategy({ query: "https://example.com/docs" });
+    expect(decision).toMatchObject({
       selected: "fast",
       ruleId: "fast_intent",
       matchedSignals: ["exact_url"],
     });
+    expect(decision.considered).toEqual([
+      { ruleId: "deep_intent", matched: false, signals: [] },
+      { ruleId: "quality_intent", matched: false, signals: [] },
+      { ruleId: "fast_intent", matched: true, signals: ["exact_url"] },
+      { ruleId: "balanced_default", matched: false, signals: ["default"] },
+    ]);
   });
 
   it("selects Quality for comparison and research intent", () => {

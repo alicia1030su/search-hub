@@ -362,7 +362,7 @@ describe("health end to end", () => {
     const response = await run;
 
     // The caller stopped it; the response must say so rather than claim success.
-    expect(response.status).toBe("failed");
+    expect(response.status).toBe("cancelled");
     expect(response.errors.some((item) => item.code === "cancelled")).toBe(true);
 
     // A cancel is not evidence about the source: no park, no cooldown, no record.
