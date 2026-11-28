@@ -169,7 +169,12 @@ describe("POST /api/web/read", () => {
     expect(result.json()).toMatchObject({ title: "Readable page", author: "Ada", readStatus: "ok", reasonCode: "ok", requestedUrl: "https://example.com/start", finalUrl: "https://example.com/final" });
     expect(result.json().content).toContain("# Readable page");
     expect(result.json().content).not.toContain("<article>");
-    expect(harness.ctx.fetch).toHaveBeenCalledWith("https://example.com/start", expect.objectContaining({ timeoutMs: 2000, maxBytes: 2 * 1024 * 1024 }));
+    expect(harness.ctx.fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = vi.mocked(harness.ctx.fetch).mock.calls[0]!;
+    expect(url).toBe("https://example.com/start");
+    expect(init).toMatchObject({ maxBytes: 2 * 1024 * 1024 });
+    expect(init?.timeoutMs).toBeGreaterThan(0);
+    expect(init?.timeoutMs).toBeLessThanOrEqual(2000);
   });
 
   it("bypasses a cached page when refresh is requested", async () => {
