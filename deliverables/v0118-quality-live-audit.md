@@ -1,6 +1,6 @@
 # v0.1.18 真实 ABBA 搜索质量证据审计
 
-审计日期：2026-11-28。审计基线：`feat/v0118-search-core`，审计时 HEAD `da69d13`。本报告不宣称质量提升。
+审计日期：2026-11-29。审计基线：`feat/v0118-search-core`，最终复核 HEAD `2621cc610dde07fa14e5de14979d8ed80c729db9`。本报告不宣称质量提升。
 
 ## 1. 结论
 
@@ -43,7 +43,14 @@ node --import tsx scripts/quality-public-smoke.mjs --provider wikipedia --query 
 node --import tsx scripts/quality-public-smoke.mjs --provider duckduckgo --query "search engine" --out deliverables/quality-public-smoke-duckduckgo.json
 ```
 
-两条命令均以 exit 4 结束，表示真实 Provider 冒烟失败。当前 shell 的 `NODE_TLS_REJECT_UNAUTHORIZED=0`，TLS 证书校验被环境禁用；因此这些失败记录不能作为 TLS 安全证据，正式评测应在该变量为 unset 的环境中重跑。
+两条命令均以 exit 4 结束，表示真实 Provider 冒烟失败。首次审计时 shell 的 `NODE_TLS_REJECT_UNAUTHORIZED=0`，TLS 证书校验被环境禁用；因此这些失败记录不能作为 TLS 安全证据。
+
+2026-11-29 在 `NODE_TLS_REJECT_UNAUTHORIZED` 未设置的环境中重试，两个 Provider 仍失败：
+
+- `deliverables/quality-public-smoke-wikipedia-retry.json`：网络错误，10,627ms，SHA-256 `330deb058bd472082f755370097c8dce713917442309bd76aad0d301563e57ce`。
+- `deliverables/quality-public-smoke-duckduckgo-retry.json`：网络错误，452ms，SHA-256 `788acb4df0ecad9ddea06c76ef1f3b0ae0e966291c7652e090868ca42b553970`。
+
+重试同样以 exit 4 结束，失败哈希与首次证据一致。当前没有可用的公开 Provider 联网路径、同 origin 双实现路由或两侧一致的 search-scope token，因此本轮真实质量结论明确为 `INSUFFICIENT_EVIDENCE`；不得把失败写成空结果、质量 0 或提升。
 
 没有调用任何付费厂商，没有使用或生成凭证。
 
