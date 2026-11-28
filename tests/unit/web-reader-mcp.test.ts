@@ -142,7 +142,7 @@ describe("MCP fetch_webpage", () => {
     expect(read).toHaveBeenCalledWith("https://example.com/", { maxContentChars: undefined, signal: controller.signal });
   });
 
-  it("forwards the HTTP request cancellation signal to search calls", async () => {
+  it.each(["search_web", "search_and_rerank", "search_and_summarize"])("forwards the HTTP request cancellation signal to %s", async (name) => {
     const controller = new AbortController();
     const execute = vi.fn(async () => ({
       taskId: "task_1",
@@ -164,7 +164,7 @@ describe("MCP fetch_webpage", () => {
         partial: false,
       },
     }));
-    await register({ search: { execute } }).callTool("search_web", { query: "q" }, {
+    await register({ search: { execute } }).callTool(name, { query: "q" }, {
       http: { authInfo: { scopes: ["search"] }, req: { signal: controller.signal } },
     });
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({ query: "q" }), { signal: controller.signal });

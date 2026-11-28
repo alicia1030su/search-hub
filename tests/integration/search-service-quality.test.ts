@@ -207,6 +207,21 @@ describe("search service quality regressions", () => {
     expect(response.degradations).toContainEqual({ stage: "rerank", reason: "model_not_configured" });
   });
 
+  it.each([
+    { query: "explicit rerank", mode: "rerank" as const },
+    { query: "explicit rerank", strategy: "quality" as const, mode: "rerank" as const },
+  ])("fails fast when an explicit rerank request has no model: %j", async (request) => {
+    const search = vi.fn(async () => ({ results: [{ title: "Unexpected", url: "https://example.com/unexpected", snippet: "body" }] }));
+    const provider = runtime("rerank-required", search);
+    const service = serviceWith({ findDefault: () => null }, [provider]);
+
+    await expect(service.execute(
+      { ...request, limit: 5, skipCache: true },
+      { evaluate: true },
+    )).rejects.toMatchObject({ code: "validation_error", status: 400 });
+    expect(search).not.toHaveBeenCalled();
+  });
+
   it("does not add rerank to an explicit embedding mode", async () => {
     const provider = runtime("explicit-embedding", async () => ({
       results: [{ title: "Semantic", url: "https://example.com/semantic", snippet: "body" }],
