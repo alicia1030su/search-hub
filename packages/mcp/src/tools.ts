@@ -354,7 +354,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           mode: "rerank",
           ...(args.rerankModelId ? { rerankModelId: args.rerankModelId } : {}),
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           rerankApplied: response.stats.rerankApplied,
@@ -392,7 +392,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           mode: "rerank_summary",
           ...(args.chatModelId ? { chatModelId: args.chatModelId } : {}),
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           summary: response.summary,

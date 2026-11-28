@@ -407,7 +407,7 @@ export class SearchService {
 
     // Fail fast before spending provider quota when an optional model is missing.
     const rerankRequired = request.rerank === true ||
-      (request.rerank === undefined && intent.effectiveStrategy !== "quality" && modeIncludesRerank(mode));
+      (request.rerank === undefined && modeIncludesRerank(mode));
     if (rerankRequired && !this.deps.models.findDefault("rerank")) {
       throw new SearchHubError("validation_error", "Rerank was requested but no rerank model is configured.");
     }
