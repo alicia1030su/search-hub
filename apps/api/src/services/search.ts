@@ -392,7 +392,9 @@ export class SearchService {
       };
     }
 
-    const wantsRerank = request.rerank ?? (intent.effectiveStrategy === "quality" || modeIncludesRerank(mode));
+    const strategyRequestsRerank = requestedStrategy === "quality" ||
+      (requestedStrategy === "auto" && requestedMode === undefined && intent.effectiveStrategy === "quality");
+    const wantsRerank = request.rerank ?? (strategyRequestsRerank || modeIncludesRerank(mode));
     const wantsEmbedding = request.embedding ?? modeIncludesEmbedding(mode);
     const wantsSummary = request.summarize ?? modeIncludesSummary(mode);
 
@@ -631,11 +633,19 @@ export class SearchService {
       });
       options.onEvent?.({ type: "status", data: { status: "running", terminal: false } });
       const beforeRequest = options.beforeRequest;
-      const performPhysical = async (sharedSignal: AbortSignal, leaderTaskId: string): Promise<SearchResponse> => {
-        const useMultiQueryPipeline = mode === "deep" || request.queryExpansion === true;
+      const performPhysical = async (sourceSignal: AbortSignal, leaderTaskId: string): Promise<SearchResponse> => {
+        const deadlineController = new AbortController();
+        const deadlineTimer = setTimeout(
+          () => deadlineController.abort(new Error("Search deadline exceeded")),
+          Math.max(0, deadlineAtMs - Date.now()),
+        );
+        deadlineTimer.unref?.();
+        const sharedSignal = AbortSignal.any([sourceSignal, deadlineController.signal]);
+        try {
+          const useMultiQueryPipeline = mode === "deep" || request.queryExpansion === true;
         let response = useMultiQueryPipeline
           ? await this.runDeep(request, runtimes, sharedSignal, leaderTaskId, skippedByHealth, beforeRequest, options.onEvent, deepPlan, deadlineAtMs)
-          : await this.runStandard(request, runtimes, sharedSignal, leaderTaskId, skippedByHealth, beforeRequest, options.onEvent);
+          : await this.runStandard(request, runtimes, sharedSignal, leaderTaskId, deadlineAtMs, skippedByHealth, beforeRequest, options.onEvent);
         if (useMultiQueryPipeline && mode !== "deep") response.mode = mode;
 
         if (wantsEmbedding && mode !== "deep") {
@@ -698,7 +708,10 @@ export class SearchService {
             this.deps.logger.warn({ err: error }, "could not persist the search response cache");
           }
         }
-        return response;
+          return response;
+        } finally {
+          clearTimeout(deadlineTimer);
+        }
       };
 
       const canShare = cacheUsable && cacheKey !== null && beforeRequest === undefined;
@@ -1049,13 +1062,17 @@ export class SearchService {
     runtimes: ProviderRuntime[],
     signal: AbortSignal,
     taskId: string,
+    deadlineAtMs: number,
     skippedByHealth: readonly SearchErrorSummary[] = [],
     beforeRequest?: (providerId: string, url: string) => void,
     onEvent?: (event: SearchExecutionEvent) => void,
   ): Promise<SearchResponse> {
     const deps = this.engineDeps();
     deps.runtimes = runtimes;
-    const response = await executeSearch(deps, request, {
+    const response = await executeSearch(deps, {
+      ...request,
+      timeoutMs: Math.max(1, deadlineAtMs - Date.now()),
+    }, {
       signal,
       taskId,
       ...(beforeRequest === undefined ? {} : { beforeRequest }),

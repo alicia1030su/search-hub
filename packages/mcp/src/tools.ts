@@ -9,7 +9,12 @@ import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 export interface McpSearchService {
-  execute(request: SearchRequest, options?: { actor?: string }): Promise<SearchResponse>;
+  execute(request: SearchRequest, options?: { actor?: string; signal?: AbortSignal }): Promise<SearchResponse>;
+}
+
+function requestSignal(context: ServerContext): AbortSignal | undefined {
+  return (context as { signal?: AbortSignal }).signal ??
+    (context as { http?: { req?: { signal?: AbortSignal } } }).http?.req?.signal;
 }
 
 export interface McpProviderService {
@@ -119,7 +124,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           ...(args.language ? { language: args.language } : {}),
           ...(args.freshness ? { freshness: args.freshness } : {}),
           ...(args.providers ? { providers: args.providers } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult(
           {
           taskId: response.taskId,
@@ -165,7 +170,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
               limit: args.limit,
               mode: "rrf",
               ...(args.language ? { language: args.language } : {}),
-            }),
+            }, { signal: requestSignal(context) }),
           ),
         );
         const merged = new Map<string, (typeof responses)[number]["results"][number]>();
@@ -205,7 +210,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           limit: args.limit,
           mode: "deep",
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           results: response.results.map(toToolResult),
@@ -236,8 +241,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
         if (!deps.webpage) {
           return jsonResult({ available: false, reason: "This server build does not expose webpage reading over MCP." }, true);
         }
-        const signal = (context as { signal?: AbortSignal }).signal;
-        const result = await deps.webpage.read(args.url, { maxContentChars: args.maxContentChars, signal });
+        const result = await deps.webpage.read(args.url, { maxContentChars: args.maxContentChars, signal: requestSignal(context) });
         const unavailable = result !== null && typeof result === "object" && "readStatus" in result && result.readStatus !== "ok";
         return jsonResult(result, unavailable);
       } catch (error) {
@@ -276,7 +280,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           mode: "rrf",
           freshness: "day",
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           results: response.results.map(toToolResult),
@@ -308,7 +312,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           limit: args.limit,
           mode: "rrf",
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           status: response.status,

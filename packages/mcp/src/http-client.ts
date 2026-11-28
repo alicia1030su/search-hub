@@ -13,7 +13,7 @@ export class HttpSearchService implements McpSearchService {
     private readonly token: string,
   ) {}
 
-  async execute(request: SearchRequest, options: { actor?: string } = {}): Promise<SearchResponse> {
+  async execute(request: SearchRequest, options: { actor?: string; signal?: AbortSignal } = {}): Promise<SearchResponse> {
     const response = await fetch(`${this.baseUrl.replace(/\/+$/, "")}/api/search`, {
       method: "POST",
       headers: {
@@ -21,6 +21,7 @@ export class HttpSearchService implements McpSearchService {
         authorization: `Bearer ${this.token}`,
       },
       body: JSON.stringify({ ...request, ...(options.actor ? { actor: options.actor } : {}) }),
+      ...(options.signal ? { signal: options.signal } : {}),
     });
     const body = (await response.json().catch(() => ({}))) as unknown;
     if (!response.ok) {
