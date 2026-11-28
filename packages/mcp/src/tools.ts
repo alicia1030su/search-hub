@@ -9,7 +9,12 @@ import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 export interface McpSearchService {
-  execute(request: SearchRequest, options?: { actor?: string }): Promise<SearchResponse>;
+  execute(request: SearchRequest, options?: { actor?: string; signal?: AbortSignal }): Promise<SearchResponse>;
+}
+
+function requestSignal(context: ServerContext): AbortSignal | undefined {
+  return (context as { signal?: AbortSignal }).signal ??
+    (context as { http?: { req?: { signal?: AbortSignal } } }).http?.req?.signal;
 }
 
 export interface McpProviderService {
@@ -17,8 +22,13 @@ export interface McpProviderService {
   status(): Promise<ProviderRuntimeSnapshot[]>;
 }
 
+export interface McpWebpageService {
+  read(url: string, options?: { maxContentChars?: number; signal?: AbortSignal }): Promise<unknown>;
+}
+
 export interface McpDeps {
   search: McpSearchService;
+  webpage?: McpWebpageService;
   providers: McpProviderService;
   /**
    * Read-only health snapshot, supplied by the API.
@@ -114,7 +124,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           ...(args.language ? { language: args.language } : {}),
           ...(args.freshness ? { freshness: args.freshness } : {}),
           ...(args.providers ? { providers: args.providers } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult(
           {
           taskId: response.taskId,
@@ -160,7 +170,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
               limit: args.limit,
               mode: "rrf",
               ...(args.language ? { language: args.language } : {}),
-            }),
+            }, { signal: requestSignal(context) }),
           ),
         );
         const merged = new Map<string, (typeof responses)[number]["results"][number]>();
@@ -200,7 +210,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           limit: args.limit,
           mode: "deep",
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           results: response.results.map(toToolResult),
@@ -210,6 +220,42 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
         });
       } catch (error) {
         return errorResult(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "fetch_webpage",
+    {
+      title: "Fetch webpage",
+      description:
+        "Read a public HTTP(S) page as bounded Markdown. Returns stable readStatus/reasonCode for unavailable pages and never launches a browser.",
+      inputSchema: z.object({
+        url: z.string().min(1).max(8192).url(),
+        maxContentChars: z.number().int().min(1).max(500_000).optional(),
+      }),
+    },
+    async (args, context) => {
+      try {
+        assertHttpToolScope(context, "search");
+        if (!deps.webpage) {
+          return jsonResult({ available: false, reason: "This server build does not expose webpage reading over MCP." }, true);
+        }
+        const result = await deps.webpage.read(args.url, { maxContentChars: args.maxContentChars, signal: requestSignal(context) });
+        const unavailable = result !== null && typeof result === "object" && "readStatus" in result && result.readStatus !== "ok";
+        return jsonResult(result, unavailable);
+      } catch (error) {
+        const code = error instanceof SearchHubError ? error.code : "unknown";
+        const toolErrorCode = code === "forbidden" ? "webpage_forbidden"
+          : code === "unauthorized" ? "webpage_auth_required"
+            : code === "timeout" ? "webpage_timeout"
+              : code === "network" ? "webpage_network_error"
+                : code === "rate_limited" ? "webpage_rate_limited"
+                  : code === "not_found" ? "webpage_endpoint_not_found"
+                    : code === "cancelled" ? "webpage_cancelled"
+                      : code === "server_error" ? "webpage_upstream_error"
+                        : "webpage_read_failed";
+        return jsonResult({ error: { code: toolErrorCode, message: "Webpage request failed" } }, true);
       }
     },
   );
@@ -234,7 +280,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           mode: "rrf",
           freshness: "day",
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           results: response.results.map(toToolResult),
@@ -266,7 +312,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           limit: args.limit,
           mode: "rrf",
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           status: response.status,
@@ -308,7 +354,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           mode: "rerank",
           ...(args.rerankModelId ? { rerankModelId: args.rerankModelId } : {}),
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           rerankApplied: response.stats.rerankApplied,
@@ -346,7 +392,7 @@ export function registerTools(server: McpServer, deps: McpDeps): void {
           mode: "rerank_summary",
           ...(args.chatModelId ? { chatModelId: args.chatModelId } : {}),
           ...(args.language ? { language: args.language } : {}),
-        });
+        }, { signal: requestSignal(context) });
         return jsonResult({
           taskId: response.taskId,
           summary: response.summary,
@@ -506,4 +552,4 @@ export function toToolResult(result: SearchResponse["results"][number]) {
 }
 
 /** Number of tools registered by `registerTools`; read by the admin status page. */
-export const MCP_TOOL_COUNT = 11;
+export const MCP_TOOL_COUNT = 12;

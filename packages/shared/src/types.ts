@@ -58,6 +58,15 @@ export type SearchMode =
 
 export type SearchTaskStatus = "running" | "completed" | "partial" | "failed" | "cancelled";
 
+export type SearchStrategy = "auto" | "fast" | "balanced" | "quality" | "deep";
+
+export interface ResolvedSearchIntent {
+  strategy?: SearchStrategy;
+  mode: SearchMode;
+  effectiveStrategy: SearchStrategy;
+  routeVersion: string;
+}
+
 export type ProviderErrorCode =
   | "rate_limited"
   | "auth_invalid"
@@ -90,6 +99,12 @@ export interface SearchRequest {
   language?: string;
   freshness?: Freshness;
   mode?: SearchMode;
+  strategy?: SearchStrategy;
+  stream?: "sse" | "ndjson";
+  queryExpansion?: boolean;
+  maxSubqueries?: number;
+  maxRounds?: number;
+  render?: boolean;
   rerank?: boolean;
   embedding?: boolean;
   summarize?: boolean;
@@ -135,7 +150,21 @@ export interface SearchResult {
   upstream?: UpstreamAttribution;
   /** Vendor-assigned position, distinct from our own `score` and source rank. */
   upstreamRank?: number;
+  /** Deep-search provenance for every query/provider/rank contribution. */
+  queryOrigins?: SearchQueryOrigin[];
   raw?: unknown;
+}
+
+export interface SearchQueryOrigin {
+  queryId: string;
+  query: string;
+  queryIndex: number;
+  kind: "original" | "expanded" | "rewrite";
+  round: number;
+  weight: number;
+  providerId: string;
+  rank: number;
+  score: number;
 }
 
 export interface ProviderAttemptStat {
@@ -200,11 +229,93 @@ export interface SearchSummary {
   degraded?: boolean;
 }
 
+export interface SearchFunnel {
+  rawReceived: number;
+  invalidDropped: number;
+  eligible: number;
+  exactDuplicateDropped: number;
+  nearDuplicateDropped: number;
+  dedupedCount: number;
+  candidateTruncatedCount: number;
+  candidateSelectedCount: number;
+  rankingInputCount: number;
+  rerankInputCount: number;
+  returnedCount: number;
+}
+
+export interface SearchTruncationReason {
+  reason: "provider_limit" | "raw_pool_limit" | "candidate_pool_limit" | "deep_budget";
+  count: number;
+}
+
+export interface DeepBudget {
+  maxQueries: number;
+  maxRounds: number;
+  maxProviderQueryCalls: number;
+  maxHttpRequests: number;
+  queriesPlanned: number;
+  roundsPlanned: number;
+  providerQueryCalls: number;
+  httpRequests: number;
+  modelCalls: number;
+  budgetExhausted: boolean;
+}
+
+export interface SearchRouteDecision {
+  providerId: string;
+  score: number;
+  reasons: string[];
+}
+
+export interface SearchRouteExplanation {
+  intent: string;
+  matchedRules: string[];
+  selectedProviderIds: string[];
+  requestedProviderCount: number;
+  selectedProviderCount: number;
+  decisions: SearchRouteDecision[];
+  truncatedProviderIds: string[];
+  selectedStrategy?: SearchStrategy;
+  ruleId?: string;
+  matchedSignals?: string[];
+  considered?: Array<{ ruleId: string; matched: boolean; signals: string[] }>;
+}
+
+export interface SearchDegradation {
+  stage: "route" | "query_expansion" | "embedding" | "rerank" | "summary";
+  reason: string;
+}
+
+export type SearchExecutionEventType =
+  | "meta"
+  | "provider_started"
+  | "provider_completed"
+  | "results_updated"
+  | "rerank_started"
+  | "status"
+  | "search_completed"
+  | "search_failed";
+
+export interface SearchExecutionEvent {
+  type: SearchExecutionEventType;
+  data: Record<string, unknown>;
+}
+
 export interface SearchResponse {
   taskId: string;
   query: string;
   mode: SearchMode;
   status: Exclude<SearchTaskStatus, "running">;
+  strategy?: SearchStrategy;
+  route?: SearchRouteExplanation;
+  appliedStages?: string[];
+  degradations?: SearchDegradation[];
+  queryExpansion?: {
+    language: string;
+    queries: Array<{ query: string; kind: string; weight: number; source: string }>;
+    skippedReasons: string[];
+  };
+  deepBudget?: DeepBudget;
   results: SearchResult[];
   stats: {
     rawCount: number;
@@ -219,6 +330,10 @@ export interface SearchResponse {
     /** True when an optional stage (rerank / embedding / summary) failed and was skipped. */
     degraded?: boolean;
     cached?: boolean;
+    requestedProviderCount?: number;
+    selectedProviderCount?: number;
+    funnel?: SearchFunnel;
+    truncationReasons?: SearchTruncationReason[];
   };
   errors: SearchErrorSummary[];
   /** AI answers with citations; kept separate from `results` on purpose. */
@@ -234,6 +349,8 @@ export interface SearchDebugInfo {
   rewrittenQueries?: string[];
   droppedDuplicates?: Array<{ url: string; keptUrl: string; reason: "exact_url" | "near_title" }>;
   perProviderResults?: Array<{ providerId: string; providerName: string; results: SearchResult[] }>;
+  selectedProviderIds?: string[];
+  rerankComparison?: { before: SearchResult[]; after: SearchResult[] };
 }
 
 /** Provider runtime configuration after DB + credential resolution. */

@@ -75,8 +75,8 @@ export interface CacheStats {
   diagnostics: CacheStatsDiagnostics;
 }
 
-export interface CacheLookup {
-  response: SearchResponse;
+export interface CacheLookup<T = SearchResponse> {
+  response: T;
   createdAt: string;
   expiresAt: string;
   hitCount: number;
@@ -241,9 +241,31 @@ export class CacheService {
   }
 
   get(key: string): CacheLookup | null {
+    return this.readJson<SearchResponse>(key);
+  }
+
+  /** Generic JSON reads share the existing lookup and LRU-touch path. */
+  getJson<T>(key: string): CacheLookup<T> | null {
+    return this.readJson<T>(key);
+  }
+
+  /**
+   * One logical lookup across fallback keys (for example v2 then legacy v1).
+   * A hit touches only the matching row and records one hit; a complete miss
+   * records one miss regardless of how many physical keys were checked.
+   */
+  getAny<T = SearchResponse>(keys: readonly string[]): CacheLookup<T> | null {
     const started = performance.now();
     try {
-      return this.getInternal(key);
+      for (const key of keys) {
+        const hit = this.getInternal<T>(key, false);
+        if (hit) {
+          this.count("hits");
+          return hit;
+        }
+      }
+      this.count("misses");
+      return null;
     } finally {
       const duration = performance.now() - started;
       this.diagnostics.recordQuery(duration);
@@ -251,26 +273,37 @@ export class CacheService {
     }
   }
 
-  private getInternal(key: string): CacheLookup | null {
+  private readJson<T>(key: string): CacheLookup<T> | null {
+    const started = performance.now();
+    try {
+      return this.getInternal<T>(key);
+    } finally {
+      const duration = performance.now() - started;
+      this.diagnostics.recordQuery(duration);
+      this.diagnostics.recordRead(duration);
+    }
+  }
+
+  private getInternal<T>(key: string, countMetrics = true): CacheLookup<T> | null {
     const nowIso = new Date(this.now()).toISOString();
     const row = this.deps.db.select().from(searchCache).where(eq(searchCache.cacheKey, key)).get();
     if (!row) {
-      this.count("misses");
+      if (countMetrics) this.count("misses");
       return null;
     }
     if (row.expiresAt <= nowIso) {
       this.deleteKeyWithTotals(key);
       this.diagnostics.recordExpiredRemoved(1);
-      this.count("misses");
+      if (countMetrics) this.count("misses");
       return null;
     }
 
-    let parsed: SearchResponse;
+    let parsed: T;
     try {
-      parsed = JSON.parse(row.responseJson) as SearchResponse;
+      parsed = JSON.parse(row.responseJson) as T;
     } catch {
       this.deleteKeyWithTotals(key);
-      this.count("misses");
+      if (countMetrics) this.count("misses");
       return null;
     }
 
@@ -281,7 +314,7 @@ export class CacheService {
       .set({ lastAccessedAt: nowIso, hitCount: row.hitCount + 1 })
       .where(eq(searchCache.cacheKey, key))
       .run();
-    this.count("hits");
+    if (countMetrics) this.count("hits");
     return {
       response: parsed,
       createdAt: row.createdAt,
@@ -291,6 +324,15 @@ export class CacheService {
   }
 
   put(key: string, response: SearchResponse, ttlSeconds: number, mode: string): CachePutResult {
+    return this.putValue(key, response, ttlSeconds, mode, response.status);
+  }
+
+  /** Generic JSON values share the same table, TTL, LRU limits and totals. */
+  putJson<T>(key: string, value: T, ttlSeconds: number, mode: string, status: string): CachePutResult {
+    return this.putValue(key, value, ttlSeconds, mode, status);
+  }
+
+  private putValue<T>(key: string, response: T, ttlSeconds: number, mode: string, status: string): CachePutResult {
     const responseJson = JSON.stringify(response);
     const sizeBytes = Buffer.byteLength(responseJson, "utf8");
     // Oversize responses are a successful search with no cache write: no
@@ -315,7 +357,7 @@ export class CacheService {
           .values({
             cacheKey: key,
             responseJson,
-            status: response.status,
+            status,
             mode,
             createdAt,
             expiresAt,
@@ -325,7 +367,7 @@ export class CacheService {
           })
           .onConflictDoUpdate({
             target: searchCache.cacheKey,
-            set: { responseJson, status: response.status, mode, createdAt, expiresAt, lastAccessedAt: createdAt, sizeBytes },
+            set: { responseJson, status, mode, createdAt, expiresAt, lastAccessedAt: createdAt, sizeBytes },
           })
           .run();
 

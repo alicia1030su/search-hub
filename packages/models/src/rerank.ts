@@ -10,11 +10,27 @@ import { scrubbingFetch } from "./redact.js";
 export interface RerankDeps {
   fetch: SafeFetch;
   apiKey?: string;
+  /** Dynamic resource-budget batch size; quantized to 8..50 when supplied. */
+  batchSize?: () => number;
+}
+
+function resolveBatchSize(deps: RerankDeps): number {
+  const dynamic = deps.batchSize?.();
+  if (dynamic !== undefined && Number.isFinite(dynamic)) {
+    return Math.max(8, Math.min(50, Math.floor(dynamic / 8) * 8));
+  }
+  return 50;
 }
 
 export interface RerankModel {
   config: ModelConfig;
-  rerank(query: string, documents: RerankDocument[], topK?: number): Promise<RerankResponse>;
+  rerank(query: string, documents: RerankDocument[], topK?: number, signal?: AbortSignal): Promise<RerankResponse>;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Rerank request cancelled");
+  }
 }
 
 interface CohereRerankResponse {
@@ -38,8 +54,9 @@ export function createRerankModel(config: ModelConfig, deps: RerankDeps): Rerank
   const safeDeps: RerankDeps = { ...deps, fetch: scrubbingFetch(deps.fetch, deps.apiKey) };
   return {
     config,
-    async rerank(query, documents, topK) {
+    async rerank(query, documents, topK, signal) {
       if (documents.length === 0) return { results: [], modelId: config.modelId };
+      throwIfAborted(signal);
       const maxChars =
         typeof (config.params as Record<string, unknown>)["maxDocChars"] === "number"
           ? Number((config.params as Record<string, unknown>)["maxDocChars"])
@@ -49,10 +66,20 @@ export function createRerankModel(config: ModelConfig, deps: RerankDeps): Rerank
         text: doc.text.length > maxChars ? `${doc.text.slice(0, maxChars)}…` : doc.text,
       }));
 
-      const ranked =
-        config.providerType === "custom-http"
-          ? await rerankCustom(config, safeDeps, query, truncated, topK)
-          : await rerankCohereCompatible(config, safeDeps, query, truncated, topK);
+      const ranked: Array<{ index?: number; score: number }> = [];
+      const batchSize = resolveBatchSize(safeDeps);
+      for (let offset = 0; offset < truncated.length; offset += batchSize) {
+        throwIfAborted(signal);
+        const batch = truncated.slice(offset, offset + batchSize);
+        const batchTopK = topK === undefined ? batch.length : Math.min(topK, batch.length);
+        const batchRanked = config.providerType === "custom-http"
+          ? await rerankCustom(config, safeDeps, query, batch, batchTopK, signal)
+          : await rerankCohereCompatible(config, safeDeps, query, batch, batchTopK, signal);
+        ranked.push(...batchRanked.map((item) => ({
+          ...item,
+          index: (item.index ?? 0) + offset,
+        })));
+      }
 
       const byId = new Map(documents.map((doc, index) => [doc.id, index] as const));
       const results = ranked
@@ -77,10 +104,12 @@ async function rerankCohereCompatible(
   query: string,
   documents: Array<{ id: string; text: string }>,
   topK?: number,
+  signal?: AbortSignal,
 ): Promise<Array<{ index?: number; score: number }>> {
   if (!deps.apiKey) {
     throw new SearchHubError("validation_error", `Rerank model ${config.name} requires an API key`);
   }
+  throwIfAborted(signal);
   const response = await deps.fetch<CohereRerankResponse>(
     `${config.baseUrl.replace(/\/+$/, "")}/v1/rerank`,
     {
@@ -97,6 +126,7 @@ async function rerankCohereCompatible(
         return_documents: false,
       }),
       timeoutMs: config.timeoutMs,
+      ...(signal === undefined ? {} : { signal }),
     },
   );
 
@@ -113,12 +143,14 @@ async function rerankCustom(
   query: string,
   documents: Array<{ id: string; text: string }>,
   topK?: number,
+  signal?: AbortSignal,
 ): Promise<Array<{ index?: number; score: number }>> {
   const cfg = config.params as CustomRerankConfig;
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (deps.apiKey) headers["authorization"] = `Bearer ${deps.apiKey}`;
   const path = cfg.path ?? "/rerank";
 
+  throwIfAborted(signal);
   const response = await deps.fetch<Record<string, unknown>>(
     `${config.baseUrl.replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`,
     {
@@ -131,6 +163,7 @@ async function rerankCustom(
         top_n: topK ?? documents.length,
       }),
       timeoutMs: config.timeoutMs,
+      ...(signal === undefined ? {} : { signal }),
     },
   );
 

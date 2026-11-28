@@ -1,6 +1,6 @@
 {
   "name": "@search-hub/core",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
@@ -12,6 +12,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@search-hub/shared": "workspace:*"
+    "@search-hub/shared": "workspace:*",
+    "cheerio": "^1.2.0"
   }
 }

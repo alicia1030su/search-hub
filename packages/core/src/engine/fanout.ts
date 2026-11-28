@@ -38,6 +38,10 @@ export interface ProviderRuntime {
   };
 }
 
+export interface ProviderSlotLimiter {
+  acquire(signal?: AbortSignal, deadlineAtMs?: number): Promise<() => void>;
+}
+
 export interface FanoutOptions {
   query: string;
   limitPerProvider: number;
@@ -58,6 +62,11 @@ export interface FanoutOptions {
    * idea how many pages an adapter will fetch.
    */
   beforeRequest?: (providerId: string, url: string) => void;
+  /** Optional observers for incremental UI/streaming consumers. */
+  onProviderStart?: (runtime: ProviderRuntime) => void;
+  onProviderComplete?: (result: FanoutResult) => void;
+  /** Optional shared concurrency gate; acquisition is deadline/cancellation aware. */
+  providerSlot?: ProviderSlotLimiter;
 }
 
 export interface FanoutResult {
@@ -233,7 +242,8 @@ export async function runProvider(
       break;
     }
 
-    const timeoutMs = Math.min(config.timeoutMs, Math.max(500, deadline - nowMs()));
+    // The task deadline always wins, including its final sub-500ms slice.
+    const timeoutMs = Math.max(1, Math.min(config.timeoutMs, deadline - nowMs()));
     const timeoutController = new AbortController();
     const timer = setTimeout(() => timeoutController.abort(new Error("provider timeout")), timeoutMs);
     const signal = combineSignals(options.signal, timeoutController.signal);
@@ -445,13 +455,28 @@ export async function fanoutProviders(
   options: FanoutOptions,
 ): Promise<FanoutResult[]> {
   if (runtimes.length === 0) return [];
+  const deadlineAtMs = Date.now() + options.deadlineMs;
   const tasks = runtimes.map(async (runtime) => {
+    let release: (() => void) | undefined;
+    let result: FanoutResult;
     try {
-      return await runProvider(runtime, options);
+      release = await options.providerSlot?.acquire(options.signal, deadlineAtMs);
+      options.onProviderStart?.(runtime);
+      // Queue time is part of the request deadline. Starting runProvider with
+      // the original duration here would silently extend every queued search.
+      result = await runProvider(runtime, {
+        ...options,
+        deadlineMs: Math.max(0, deadlineAtMs - Date.now()),
+      });
     } catch (error) {
-      const code: ProviderErrorCode = isAbortError(error) ? "cancelled" : "unknown";
+      const classified = classifyError(error);
+      const code: ProviderErrorCode = options.signal.aborted || isAbortError(error)
+        ? "cancelled"
+        : error instanceof SearchHubError && ["timeout", "rate_limited", "cancelled"].includes(error.code)
+          ? error.code as ProviderErrorCode
+          : classified.code;
       const message = redactSecrets(errorMessage(error));
-      return {
+      result = {
         providerId: runtime.config.id,
         providerName: runtime.config.name,
         providerType: runtime.config.type,
@@ -475,7 +500,11 @@ export async function fanoutProviders(
           message,
         },
       } satisfies FanoutResult;
+    } finally {
+      release?.();
     }
+    options.onProviderComplete?.(result);
+    return result;
   });
 
   return Promise.all(tasks);

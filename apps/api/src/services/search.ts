@@ -1,17 +1,37 @@
 import { and, eq, lt } from "drizzle-orm";
 import {
+  ProviderError,
   SearchHubError,
+  normalizeUrl,
   redactSecrets,
   type Freshness,
   type ProviderErrorCode,
   type SearchErrorSummary,
+  type SearchExecutionEvent,
   type SearchRequest,
   type SearchResponse,
+  type SearchStrategy,
+  type SearchRouteExplanation,
+  type SearchDegradation,
   type SearchResult,
+  type SearchFunnel,
+  type SearchQueryOrigin,
+  type SearchTruncationReason,
   type SafeFetch,
   type Logger,
 } from "@search-hub/shared";
-import { executeSearch, type ProviderRuntime } from "@search-hub/core";
+import {
+  dedupeResults,
+  executeSearch,
+  expandQuery,
+  fuseLayeredRrf,
+  normalizeQueryIdentity,
+  resolveSearchIntent,
+  routeProviders,
+  routeSearchStrategy,
+  type CandidateResult,
+  type ProviderRuntime,
+} from "@search-hub/core";
 import { rerankWithEmbeddings, rewriteQuery, summarizeResults } from "@search-hub/models";
 import type { SearchHubDb } from "@search-hub/db";
 import { auditLogs, searchEvents, searchGroups, searchTasks } from "@search-hub/db";
@@ -20,6 +40,14 @@ import type { ModelService } from "./models.js";
 import type { SettingsService } from "./settings.js";
 import { CacheService } from "./cache.js";
 import { SearchFlightService } from "./singleflight.js";
+import type { ResourceSlotLimiter } from "./resource-budget.js";
+import {
+  buildSearchFingerprintV1,
+  buildSearchFingerprintV2,
+  canReadV1,
+  type SearchCacheV1Input,
+  type SearchCacheV2Input,
+} from "./search-cache-key.js";
 
 export interface SearchServiceDeps {
   db: SearchHubDb;
@@ -36,9 +64,59 @@ export interface SearchServiceDeps {
   health: { blockedProviders(now?: number): Map<string, { code: string; message: string; until: string }> };
   /** Persistent response cache. Shared by REST, MCP and Skills. */
   cache: CacheService;
+  /** Optional shared concurrency gate for provider fanout and webpage reads. */
+  resourceSlots?: ResourceSlotLimiter;
 }
 
 const MAX_STORED_RESPONSE_BYTES = 512 * 1024;
+
+interface DeepQueryPlanItem {
+  query: string;
+  id: string;
+  kind: "original" | "expanded" | "rewrite";
+  weight: number;
+  queryIndex: number;
+  round: number;
+}
+
+interface DeepQueryPlan {
+  queries: DeepQueryPlanItem[];
+  expansionMetadata?: SearchResponse["queryExpansion"];
+  degradations: SearchDegradation[];
+  modelCalls: number;
+  maxQueries: number;
+  maxRounds: number;
+  roundsPlanned: number;
+}
+
+function abortMessage(signal?: AbortSignal): string {
+  const reason = signal?.reason;
+  return reason instanceof Error ? reason.message : String(reason ?? "");
+}
+
+function isDeadlineAbort(signal?: AbortSignal): boolean {
+  return signal?.aborted === true && /deadline|timeout/i.test(abortMessage(signal));
+}
+
+function isCancellationAbort(signal?: AbortSignal): boolean {
+  return signal?.aborted === true && !isDeadlineAbort(signal);
+}
+
+function emptyFunnel(): SearchFunnel {
+  return {
+    rawReceived: 0,
+    invalidDropped: 0,
+    eligible: 0,
+    exactDuplicateDropped: 0,
+    nearDuplicateDropped: 0,
+    dedupedCount: 0,
+    candidateTruncatedCount: 0,
+    candidateSelectedCount: 0,
+    rankingInputCount: 0,
+    rerankInputCount: 0,
+    returnedCount: 0,
+  };
+}
 
 /**
  * Maps a user-facing preset onto the provider capability it implies.
@@ -63,6 +141,10 @@ function modeIncludesEmbedding(mode: SearchRequest["mode"]): boolean {
 
 function modeIncludesSummary(mode: SearchRequest["mode"]): boolean {
   return mode === "rerank_summary";
+}
+
+function modeUsesRrfForResponse(mode: SearchRequest["mode"]): boolean {
+  return mode !== "basic";
 }
 
 /**
@@ -135,9 +217,35 @@ export class SearchService {
        * vendor spend passes this instead of counting "attempts" after the fact.
        */
       beforeRequest?: (providerId: string, url: string) => void;
+      /** Optional incremental observer used by streaming transports. */
+      onEvent?: (event: SearchExecutionEvent) => void;
     } = {},
   ): Promise<SearchResponse> {
     const settings = this.deps.settings.get();
+    const requestedMode = request.mode;
+    const requestedStrategy = request.strategy;
+    const routedAuto = requestedStrategy === "auto" ? routeSearchStrategy(request) : null;
+    const explicitModeStrategy: SearchStrategy = requestedMode === "deep"
+      ? "deep"
+      : requestedMode === "rerank"
+        ? "quality"
+        : requestedMode === "basic" || requestedMode === "web" || requestedMode === "grounded"
+          ? "fast"
+          : "balanced";
+    const autoRoute = routedAuto && requestedMode !== undefined
+      ? {
+          ...routedAuto,
+          selected: explicitModeStrategy,
+          ruleId: "explicit_mode_override",
+          matchedSignals: ["explicit_mode"],
+        }
+      : routedAuto;
+    const intent = resolveSearchIntent(
+      autoRoute && requestedMode === undefined ? { ...request, strategy: autoRoute.selected } : request,
+      settings.defaults.mode,
+    );
+    if (autoRoute) intent.effectiveStrategy = autoRoute.selected;
+    request = { ...request, mode: intent.mode };
     const taskId = `task_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort(options.signal?.reason ?? new Error("cancelled"));
@@ -150,6 +258,12 @@ export class SearchService {
 
     const providerIds = this.resolveProviderIds(request);
     let runtimes = this.deps.providers.runtimesFor(providerIds);
+    if (providerIds.length > 0) {
+      const byId = new Map(runtimes.map((runtime) => [runtime.config.id, runtime] as const));
+      runtimes = providerIds.map((id) => byId.get(id)).filter((runtime): runtime is ProviderRuntime => runtime !== undefined);
+    } else {
+      runtimes = [...runtimes].sort((left, right) => left.config.id.localeCompare(right.config.id));
+    }
 
     // Capability presets: "web" must never return an AI answer, "grounded" must
     // never return a web page list. Filtering here (not in the UI) keeps REST,
@@ -167,7 +281,7 @@ export class SearchService {
       );
     }
 
-    const mode = request.mode ?? settings.defaults.mode;
+    const mode = intent.mode;
 
     // Health-based isolation: a source parked for an account-wide failure (quota
     // exhausted, credential rejected) is skipped until its cooldown expires.
@@ -177,6 +291,34 @@ export class SearchService {
     // overwrite each other's skip list, so one could report the other's parked
     // sources — or none at all. It is threaded explicitly from here.
     const blocked = this.deps.health.blockedProviders();
+    let routeExplanation: SearchRouteExplanation | undefined;
+    if (request.strategy) {
+      const observations = Object.fromEntries([...blocked.keys()].map((id) => [id, { blocked: true, successRate: 0 }]));
+      routeExplanation = routeProviders({
+        query: request.query,
+        runtimes,
+        capability,
+        explicitProviderIds: providerIds,
+        observations,
+      });
+      if (autoRoute) {
+        routeExplanation = {
+          ...routeExplanation,
+          selectedStrategy: autoRoute.selected,
+          ruleId: autoRoute.ruleId,
+          matchedSignals: autoRoute.matchedSignals,
+          considered: autoRoute.considered,
+        };
+      }
+      const selected = new Set(routeExplanation.selectedProviderIds);
+      runtimes = runtimes.filter((runtime) => selected.has(runtime.config.id));
+      if (providerIds.length > 0) {
+        const byId = new Map(runtimes.map((runtime) => [runtime.config.id, runtime] as const));
+        runtimes = providerIds.map((id) => byId.get(id)).filter((runtime): runtime is ProviderRuntime => runtime !== undefined);
+      } else {
+        runtimes = [...runtimes].sort((left, right) => left.config.id.localeCompare(right.config.id));
+      }
+    }
     let skippedByHealth: SearchErrorSummary[] = [];
     if (blocked.size > 0) {
       const skipped: SearchErrorSummary[] = [];
@@ -189,9 +331,29 @@ export class SearchService {
           code: reason.code as SearchErrorSummary["code"],
           message: `${reason.message} until ${reason.until}`,
         });
-        return false;
+        return request.strategy !== undefined;
       });
       skippedByHealth = skipped;
+      if (request.strategy !== undefined) {
+        runtimes = runtimes.map((runtime) => {
+          const reason = blocked.get(runtime.config.id);
+          if (!reason) return runtime;
+          return {
+            ...runtime,
+            adapter: {
+              ...runtime.adapter,
+              search: async () => {
+                throw new ProviderError(
+                  runtime.config.id,
+                  runtime.config.type,
+                  reason.code as ProviderErrorCode,
+                  `${reason.message} until ${reason.until}`,
+                );
+              },
+            },
+          } satisfies ProviderRuntime;
+        });
+      }
       if (runtimes.length === 0) {
         // Structured failure, never an empty "success". It is persisted first:
         // the caller is holding a taskId, so `getTask` must be able to find it.
@@ -202,15 +364,37 @@ export class SearchService {
           skipped,
           "Every selected source is parked by the health gate",
         );
+        options.onEvent?.({
+          type: "meta",
+          data: {
+            taskId,
+            query: request.query,
+            mode,
+            strategy: request.strategy,
+            route: routeExplanation,
+            selectedProviderIds: [],
+            requestedProviderCount: routeExplanation?.requestedProviderCount ?? 0,
+            selectedProviderCount: 0,
+          },
+        });
+        options.onEvent?.({ type: "search_failed", data: { status: response.status, errors: response.errors, failedSources: response.failedSources } });
         if (options.evaluate !== true) {
           this.persistTaskRow(taskId, request, mode, runtimes, response, options.actor);
         }
         return response;
       }
     }
+    if (routeExplanation) {
+      routeExplanation = {
+        ...routeExplanation,
+        selectedProviderIds: runtimes.map((runtime) => runtime.config.id),
+        selectedProviderCount: runtimes.length,
+      };
+    }
 
-
-    const wantsRerank = request.rerank ?? modeIncludesRerank(mode);
+    const strategyRequestsRerank = requestedStrategy === "quality" ||
+      (requestedStrategy === "auto" && requestedMode === undefined && intent.effectiveStrategy === "quality");
+    const wantsRerank = request.rerank ?? (strategyRequestsRerank || modeIncludesRerank(mode));
     const wantsEmbedding = request.embedding ?? modeIncludesEmbedding(mode);
     const wantsSummary = request.summarize ?? modeIncludesSummary(mode);
 
@@ -222,7 +406,9 @@ export class SearchService {
     if (request.chatModelId) this.deps.models.getEnabled(request.chatModelId, "chat");
 
     // Fail fast before spending provider quota when an optional model is missing.
-    if (wantsRerank && !this.deps.models.findDefault("rerank")) {
+    const rerankRequired = request.rerank === true ||
+      (request.rerank === undefined && modeIncludesRerank(mode));
+    if (rerankRequired && !this.deps.models.findDefault("rerank")) {
       throw new SearchHubError("validation_error", "Rerank was requested but no rerank model is configured.");
     }
     if (wantsEmbedding && !this.deps.models.findDefault("embedding")) {
@@ -231,14 +417,30 @@ export class SearchService {
         "Semantic scoring was requested but no embedding model is configured.",
       );
     }
-    if ((wantsSummary || mode === "deep") && !this.deps.models.findDefault("chat")) {
+    if (wantsSummary && !this.deps.models.findDefault("chat")) {
       throw new SearchHubError(
         "validation_error",
-        "AI summarization/deep search requires a chat model. Add one in AI Models or use basic mode.",
+        "AI summarization requires a chat model. Add one in AI Models or disable summarize.",
       );
     }
 
     const startedAt = Date.now();
+    const deadlineAtMs = startedAt + (request.timeoutMs ?? settings.defaults.timeoutMs);
+    let deepPlan: DeepQueryPlan | undefined;
+    if (mode === "deep" || request.queryExpansion === true) {
+      const planningDeadline = new AbortController();
+      const planningSignal = AbortSignal.any([controller.signal, planningDeadline.signal]);
+      const planningTimer = setTimeout(
+        () => planningDeadline.abort(new Error("Search deadline exceeded")),
+        Math.max(1, deadlineAtMs - Date.now()),
+      );
+      planningTimer.unref();
+      try {
+        deepPlan = await this.prepareDeepPlan(request, planningSignal);
+      } finally {
+        clearTimeout(planningTimer);
+      }
+    }
     const cacheConfig = settings.cache;
     // `includeRaw` responses carry the upstream payload verbatim. Persisting
     // them would write provider-internal debug data into the database and hand
@@ -252,49 +454,73 @@ export class SearchService {
       !rawBypass &&
       options.evaluate !== true;
 
-    // Every input that can change the *content* of the response belongs in the
-    // key. Forgetting one is not a performance bug, it is a correctness bug: a
-    // request that asked for less could be served a richer cached response.
-    const cacheKey = cacheUsable
-      ? CacheService.buildKey({
-          v: 1,
-          query: request.query,
-          mode,
-          capability: capability ?? null,
-          // Sorted so provider order in the request cannot split one entry in two.
-          providers: runtimes
-            .map((runtime) =>
-              providerFingerprint(runtime, this.deps.providers.credentialVersion(runtime.config.id)),
-            )
-            .sort(),
-          limit: request.limit ?? settings.defaults.limit,
-          perProviderLimit: request.perProviderLimit ?? null,
-          timeoutMs: request.timeoutMs ?? null,
-          language: request.language ?? null,
-          freshness: request.freshness ?? null,
-          includeRaw: false,
-          rerank: wantsRerank,
-          embedding: wantsEmbedding,
-          summarize: wantsSummary,
-          // The id alone is not enough: the same id can point at a different
-          // model, endpoint or parameter set after an edit.
-          models: {
-            rerank: wantsRerank
-              ? modelFingerprint(this.deps.models.resolveConfig(request.rerankModelId, "rerank"))
-              : null,
-            embedding: wantsEmbedding
-              ? modelFingerprint(this.deps.models.resolveConfig(request.embeddingModelId, "embedding"))
-              : null,
-            chat:
-              wantsSummary || mode === "deep"
-                ? modelFingerprint(this.deps.models.resolveConfig(request.chatModelId, "chat"))
-                : null,
-          },
-          // The health gate decides which sources may be used. A cached entry
-          // produced while a source was parked must not be replayed after the
-          // park lifts and vice versa, so the gate's verdict is part of the key.
-          parked: [...blocked.keys()].sort(),
-        })
+    const providerIdentities = runtimes.map((runtime) => ({
+      id: runtime.config.id,
+      capability: runtime.adapter.capability ?? "raw_search",
+      configFingerprint: providerFingerprint(runtime, this.deps.providers.credentialVersion(runtime.config.id)),
+      credentialVersion: this.deps.providers.credentialVersion(runtime.config.id),
+    }));
+    const modelIdentities: NonNullable<SearchCacheV2Input["models"]> = {};
+    if (wantsRerank && this.deps.models.findDefault?.("rerank")) {
+      const fingerprint = modelFingerprint(this.deps.models.resolveConfig(request.rerankModelId, "rerank"));
+      if (fingerprint) modelIdentities.rerank = { fingerprint, stageVersion: "rerank-v1" };
+    }
+    if (wantsEmbedding) {
+      const fingerprint = modelFingerprint(this.deps.models.resolveConfig(request.embeddingModelId, "embedding"));
+      if (fingerprint) modelIdentities.embedding = { fingerprint, stageVersion: "embedding-v1" };
+    }
+    if ((wantsSummary || mode === "deep") && this.deps.models.findDefault?.("chat")) {
+      const fingerprint = modelFingerprint(this.deps.models.resolveConfig(request.chatModelId, "chat"));
+      if (fingerprint) modelIdentities.chat = { fingerprint, stageVersion: "chat-v1" };
+    }
+    const legacyInput: SearchCacheV1Input = {
+      query: request.query,
+      mode,
+      capability: capability ?? null,
+      providers: providerIdentities.map((provider) => provider.configFingerprint).sort(),
+      limit: request.limit ?? settings.defaults.limit,
+      perProviderLimit: request.perProviderLimit ?? null,
+      timeoutMs: request.timeoutMs ?? null,
+      language: request.language ?? null,
+      freshness: request.freshness ?? null,
+      rerank: wantsRerank,
+      embedding: wantsEmbedding,
+      summarize: wantsSummary,
+      models: {
+        rerank: wantsRerank ? modelIdentities.rerank?.fingerprint ?? null : null,
+        embedding: wantsEmbedding ? modelIdentities.embedding?.fingerprint ?? null : null,
+        chat: wantsSummary || mode === "deep" ? modelIdentities.chat?.fingerprint ?? null : null,
+      },
+      parked: [...blocked.keys()].sort(),
+    };
+    const legacyFingerprint = buildSearchFingerprintV1(legacyInput);
+    const v2Fingerprint = buildSearchFingerprintV2({
+      query: request.query,
+      mode: requestedMode,
+      strategy: requestedStrategy,
+      capability: capability ?? null,
+      effectiveMode: mode,
+      effectiveStrategy: intent.effectiveStrategy,
+      limit: request.limit ?? settings.defaults.limit,
+      perProviderLimit: request.perProviderLimit ?? null,
+      providers: providerIdentities,
+      routeVersion: intent.routeVersion,
+      queryExpansion: request.queryExpansion === true,
+      maxSubqueries: request.maxSubqueries,
+      maxRounds: request.maxRounds,
+      queryPlan: deepPlan?.queries.map((query) => ({
+        queryId: query.id,
+        query: query.query,
+        kind: query.kind,
+        round: query.round,
+        weight: query.weight,
+      })) ?? [{ queryId: "q1", query: request.query, kind: "original", round: 1, weight: 1 }],
+      models: modelIdentities,
+      parked: [...blocked.keys()].sort(),
+    });
+    const cacheKey = cacheUsable ? CacheService.buildKey(v2Fingerprint) : null;
+    const legacyCacheKey = cacheUsable && canReadV1(legacyInput, legacyFingerprint)
+      ? CacheService.buildKey(legacyFingerprint)
       : null;
 
     if (cacheUsable && cacheKey) {
@@ -303,7 +529,7 @@ export class SearchService {
       // cache fault into a 500 would make the cache a dependency.
       let hit: ReturnType<typeof this.deps.cache.get> = null;
       try {
-        hit = this.deps.cache.get(cacheKey);
+        hit = this.deps.cache.getAny(legacyCacheKey ? [cacheKey, legacyCacheKey] : [cacheKey]);
       } catch (error) {
         this.deps.logger.warn({ err: error }, "cache lookup failed; continuing without a hit");
       }
@@ -331,6 +557,19 @@ export class SearchService {
           cached.stats.partial = true;
           if (cached.status === "completed") cached.status = "partial";
         }
+        options.onEvent?.({
+          type: "meta",
+          data: {
+            taskId,
+            query: request.query,
+            mode,
+            selectedProviderIds: runtimes.map((runtime) => runtime.config.id),
+            requestedProviderCount: runtimes.length,
+            selectedProviderCount: runtimes.length,
+            cached: true,
+          },
+        });
+        options.onEvent?.({ type: "search_completed", data: { ...cached, cached: true } as unknown as Record<string, unknown> });
         this.deps.db
           .insert(searchTasks)
           .values({
@@ -379,28 +618,88 @@ export class SearchService {
     this.controllers.set(taskId, controller);
 
     try {
+      options.onEvent?.({
+        type: "meta",
+        data: {
+          taskId,
+          query: request.query,
+          mode,
+          strategy: request.strategy,
+          route: routeExplanation,
+          selectedProviderIds: runtimes.map((runtime) => runtime.config.id),
+          requestedProviderCount: routeExplanation?.requestedProviderCount ?? runtimes.length,
+          selectedProviderCount: runtimes.length,
+        },
+      });
+      options.onEvent?.({ type: "status", data: { status: "running", terminal: false } });
       const beforeRequest = options.beforeRequest;
-      const performPhysical = async (sharedSignal: AbortSignal, leaderTaskId: string): Promise<SearchResponse> => {
-        let response =
-          mode === "deep"
-            ? await this.runDeep(request, runtimes, sharedSignal, leaderTaskId, skippedByHealth, beforeRequest)
-            : await this.runStandard(request, runtimes, sharedSignal, leaderTaskId, skippedByHealth, beforeRequest);
+      const performPhysical = async (sourceSignal: AbortSignal, leaderTaskId: string): Promise<SearchResponse> => {
+        const deadlineController = new AbortController();
+        const deadlineTimer = setTimeout(
+          () => deadlineController.abort(new Error("Search deadline exceeded")),
+          Math.max(0, deadlineAtMs - Date.now()),
+        );
+        deadlineTimer.unref?.();
+        const sharedSignal = AbortSignal.any([sourceSignal, deadlineController.signal]);
+        try {
+          const useMultiQueryPipeline = mode === "deep" || request.queryExpansion === true;
+        let response = useMultiQueryPipeline
+          ? await this.runDeep(request, runtimes, sharedSignal, leaderTaskId, skippedByHealth, beforeRequest, options.onEvent, deepPlan, deadlineAtMs)
+          : await this.runStandard(request, runtimes, sharedSignal, leaderTaskId, deadlineAtMs, skippedByHealth, beforeRequest, options.onEvent);
+        if (useMultiQueryPipeline && mode !== "deep") response.mode = mode;
 
         if (wantsEmbedding && mode !== "deep") {
-          response = await this.applyEmbedding(response, request, sharedSignal);
+          response = await this.applyEmbedding(response, request, sharedSignal, deadlineAtMs);
         }
         if (wantsRerank && mode !== "deep") {
-          response = await this.applyRerank(response, request, sharedSignal);
+          options.onEvent?.({ type: "rerank_started", data: { taskId: leaderTaskId, candidateCount: response.results.length } });
+          response = await this.applyRerank(response, request, sharedSignal, deadlineAtMs);
         }
         // A failed response has no results to summarize; calling the model would
         // add a second, misleading error on top of the real provider failure.
-        if ((wantsSummary || mode === "deep") && response.status !== "failed") {
+        if ((wantsSummary || mode === "deep") && response.status !== "failed" && !sharedSignal.aborted && this.deps.models.findDefault?.("chat")) {
           response = await this.applySummary(response, request, sharedSignal);
+        } else if (mode === "deep" && !this.deps.models.findDefault?.("chat")) {
+          response.degradations = [
+            ...(response.degradations ?? []),
+            { stage: "summary", reason: "model_not_configured" },
+          ];
         }
 
+        response.results = response.results.slice(0, request.limit ?? 20);
+        if (response.stats.funnel) response.stats.funnel.returnedCount = response.results.length;
+        if (request.strategy) {
+          response.strategy = request.strategy;
+          if (routeExplanation) response.route = routeExplanation;
+          response.appliedStages = [
+            "fanout",
+            modeUsesRrfForResponse(mode) ? "rrf" : "basic",
+            ...(response.queryExpansion ? ["query_expansion"] : []),
+            ...(response.stats.embeddingApplied ? ["embedding"] : []),
+            ...(response.stats.rerankApplied ? ["rerank"] : []),
+            ...(response.stats.summaryApplied ? ["summary"] : []),
+          ];
+          const degradations: SearchDegradation[] = [...(response.degradations ?? [])];
+          if (request.strategy === "quality" && !this.deps.models.findDefault("rerank")) {
+            degradations.push({ stage: "rerank", reason: "model_not_configured" });
+          }
+          if (degradations.length > 0) response.degradations = degradations;
+        }
+        options.onEvent?.({
+          type: "results_updated",
+          data: { results: response.results, stats: response.stats, errors: response.errors, failedSources: response.failedSources },
+        });
         response.stats.timing.totalMs = Date.now() - startedAt;
         response.stats.timing.dbWriteMs = Math.round(dbWriteMs * 100) / 100;
-        const cancelled = sharedSignal.aborted;
+        const cancelled = isCancellationAbort(sharedSignal);
+        options.onEvent?.({ type: "status", data: { status: response.status, terminal: false } });
+        if (cancelled || response.status === "cancelled") {
+          options.onEvent?.({ type: "status", data: { status: "cancelled", terminal: true } });
+        } else if (response.status === "failed") {
+          options.onEvent?.({ type: "search_failed", data: { status: response.status, errors: response.errors, failedSources: response.failedSources } });
+        } else {
+          options.onEvent?.({ type: "search_completed", data: { ...response } as unknown as Record<string, unknown> });
+        }
         if (cacheUsable && cacheKey && this.isCacheable(response, cancelled)) {
           try {
             this.deps.cache.put(cacheKey, response, cacheConfig.ttlSeconds, mode);
@@ -409,14 +708,32 @@ export class SearchService {
             this.deps.logger.warn({ err: error }, "could not persist the search response cache");
           }
         }
-        return response;
+          return response;
+        } finally {
+          clearTimeout(deadlineTimer);
+        }
       };
 
       const canShare = cacheUsable && cacheKey !== null && beforeRequest === undefined;
-      const deadlineMs = request.timeoutMs ?? settings.defaults.timeoutMs;
+      let ledPhysical = false;
+      const physical = (sharedSignal: AbortSignal): Promise<SearchResponse> => {
+        ledPhysical = true;
+        return performPhysical(sharedSignal, taskId);
+      };
       const shared = canShare
-        ? await this.flights.run(cacheKey, controller.signal, (sharedSignal) => performPhysical(sharedSignal, taskId), { deadlineAtMs: startedAt + deadlineMs })
+        ? await this.flights.run(cacheKey, controller.signal, physical, { deadlineAtMs })
         : await performPhysical(controller.signal, taskId);
+      if (canShare && !ledPhysical) {
+        options.onEvent?.({ type: "results_updated", data: { results: shared.results, stats: shared.stats, errors: shared.errors, failedSources: shared.failedSources } });
+        options.onEvent?.({ type: "status", data: { status: shared.status, terminal: false } });
+        if (shared.status === "failed") {
+          options.onEvent?.({ type: "search_failed", data: { status: shared.status, errors: shared.errors, failedSources: shared.failedSources } });
+        } else if (shared.status === "cancelled") {
+          options.onEvent?.({ type: "status", data: { status: "cancelled", terminal: true } });
+        } else {
+          options.onEvent?.({ type: "search_completed", data: { ...shared } as unknown as Record<string, unknown> });
+        }
+      }
       const response: SearchResponse = {
         ...structuredClone(shared),
         taskId,
@@ -437,30 +754,28 @@ export class SearchService {
         (output, runtime) => this.redactForProvider(runtime.config.id, output),
         redactSecrets(rawMessage),
       );
-      const status = controller.signal.aborted ? "cancelled" : "failed";
+      const externalCancelled = isCancellationAbort(controller.signal);
+      const deadline = isDeadlineAbort(controller.signal) || /deadline|timeout/i.test(message);
+      const status = externalCancelled ? "cancelled" : "failed";
+      const errorCode = externalCancelled ? "cancelled" : deadline ? "timeout" : "unknown";
       if (options.evaluate !== true) {
         this.deps.db
           .update(searchTasks)
           .set({
             status,
             durationMs: Date.now() - startedAt,
-            errorsJson: JSON.stringify([{ providerId: "engine", code: "unknown", message }]),
+            errorsJson: JSON.stringify([{ providerId: "engine", code: errorCode, message }]),
             diagnosticsSanitized: true,
             finishedAt: new Date().toISOString(),
           })
           .where(eq(searchTasks.id, taskId))
           .run();
       }
-      if (controller.signal.aborted && options.signal?.aborted) {
-        const response = this.failedResponse(request, mode, taskId, [], "Search cancelled by caller");
-        response.errors = [{
-          providerId: "engine",
-          providerName: "Search Hub",
-          code: "cancelled",
-          message: "Search cancelled by caller",
-        }];
-        response.failedSources = [];
-        return response;
+      if (externalCancelled) {
+        return this.failedResponse(request, mode, taskId, [], "Search cancelled by caller", "cancelled");
+      }
+      if (deadline) {
+        return this.failedResponse(request, mode, taskId, [], "Search deadline exceeded", "failed");
       }
       throw error;
     } finally {
@@ -496,16 +811,25 @@ export class SearchService {
     actor?: string,
     options: { allowUnowned?: boolean } = {},
   ): boolean {
-    if (actor !== undefined) {
-      const task = this.getTask(taskId);
-      if (!task || (task.actor !== actor && !(task.actor === null && options.allowUnowned))) {
-        return false;
-      }
+    return this.cancelDetailed(taskId, actor, options).ok;
+  }
+
+  cancelDetailed(
+    taskId: string,
+    actor?: string,
+    options: { allowUnowned?: boolean } = {},
+  ): { ok: boolean; status: "cancelling" | "already_terminal" | "not_found" | "forbidden"; taskStatus?: string } {
+    const task = this.getTask(taskId);
+    if (actor !== undefined && (!task || (task.actor !== actor && !(task.actor === null && options.allowUnowned)))) {
+      return { ok: false, status: "forbidden" };
+    }
+    if (task && task.status !== "running") {
+      return { ok: false, status: "already_terminal", taskStatus: task.status };
     }
     const controller = this.controllers.get(taskId);
-    if (!controller) return false;
-    controller.abort(new Error("cancelled by user"));
-    return true;
+    if (!controller) return { ok: false, status: "not_found" };
+    if (!controller.signal.aborted) controller.abort(new Error("cancelled by user"));
+    return { ok: true, status: "cancelling" };
   }
 
   getTask(taskId: string): {
@@ -648,12 +972,13 @@ export class SearchService {
     taskId: string,
     errors: SearchErrorSummary[],
     reason: string,
+    status: "failed" | "cancelled" = "failed",
   ): SearchResponse {
     return {
       taskId,
       query: request.query,
       mode,
-      status: "failed",
+      status,
       results: [],
       stats: {
         rawCount: 0,
@@ -665,9 +990,16 @@ export class SearchService {
         summaryApplied: false,
         partial: true,
         timing: { totalMs: 0, fanoutMs: 0, fusionMs: 0 },
+        funnel: emptyFunnel(),
+        truncationReasons: [],
       },
-      errors: [...errors, { providerId: "engine", providerName: "Search Hub", code: "no_available_key", message: reason }],
-      failedSources: errors.map((item) => ({ id: item.providerId, code: item.code })),
+      errors: [...errors, {
+        providerId: "engine",
+        providerName: "Search Hub",
+        code: status === "cancelled" ? "cancelled" : status === "failed" && /timeout|deadline/i.test(reason) ? "timeout" : "no_available_key",
+        message: reason,
+      }],
+      failedSources: status === "cancelled" ? [] : errors.map((item) => ({ id: item.providerId, code: item.code })),
       debug: { rewrittenQueries: [] },
     };
   }
@@ -682,12 +1014,14 @@ export class SearchService {
       if (!group) throw new SearchHubError("not_found", `Search group "${request.group}" not found`);
       try {
         const ids = JSON.parse(group.providerIdsJson) as unknown;
-        return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+        return Array.isArray(ids)
+          ? [...new Set(ids.filter((id): id is string => typeof id === "string"))].sort()
+          : [];
       } catch {
         return [];
       }
     }
-    return request.providers ?? [];
+    return [...new Set(request.providers ?? [])];
   }
 
   private engineDeps() {
@@ -728,44 +1062,178 @@ export class SearchService {
     runtimes: ProviderRuntime[],
     signal: AbortSignal,
     taskId: string,
+    deadlineAtMs: number,
     skippedByHealth: readonly SearchErrorSummary[] = [],
     beforeRequest?: (providerId: string, url: string) => void,
+    onEvent?: (event: SearchExecutionEvent) => void,
   ): Promise<SearchResponse> {
     const deps = this.engineDeps();
     deps.runtimes = runtimes;
-    const response = await executeSearch(deps, request, {
+    const response = await executeSearch(deps, {
+      ...request,
+      timeoutMs: Math.max(1, deadlineAtMs - Date.now()),
+    }, {
       signal,
       taskId,
       ...(beforeRequest === undefined ? {} : { beforeRequest }),
+      ...(this.deps.resourceSlots === undefined ? {} : { providerSlot: this.deps.resourceSlots }),
+      ...(onEvent === undefined ? {} : {
+        onEvent: (event) => {
+          if (event.type !== "meta") onEvent(event);
+        },
+      }),
     });
     this.applyHealthSkips(response, skippedByHealth);
     if (signal.aborted) {
-      response.status = "failed";
+      const deadline = isDeadlineAbort(signal);
+      response.status = deadline ? "failed" : "cancelled";
       response.errors.push({
         providerId: "engine",
         providerName: "Search Hub",
-        code: "cancelled",
-        message: "Search cancelled by caller",
+        code: deadline ? "timeout" : "cancelled",
+        message: deadline ? "Search deadline exceeded" : "Search cancelled by caller",
       });
     }
     return response;
   }
 
-  /**
-   * Deep mode: rewrite the query, run up to 3 retrievals and merge by URL.
-   * Model rewriting is best-effort; a failure falls back to the original query.
-   */
+  /** Builds the actual Deep query plan once, before cache identity is computed. */
+  private async prepareDeepPlan(request: SearchRequest, signal: AbortSignal): Promise<DeepQueryPlan> {
+    let expansionMetadata: SearchResponse["queryExpansion"];
+    const degradations: SearchDegradation[] = [];
+    let modelCalls = 0;
+    const maxQueries = Math.min(4, Math.max(1, request.maxSubqueries ?? (request.strategy || request.queryExpansion ? 4 : 3)));
+    const maxRounds = Math.min(2, Math.max(1, request.maxRounds ?? 2));
+    let queries: DeepQueryPlanItem[];
+    const modelService = this.deps.models as Partial<ModelService>;
+    const chatAvailable = Boolean(
+      request.chatModelId ||
+      (typeof modelService.findDefault === "function" ? modelService.findDefault("chat") : typeof modelService.chatModel === "function"),
+    );
+    if (request.queryExpansion === true || !chatAvailable) {
+      const chat = chatAvailable ? this.deps.models.chatModel(request.chatModelId) : null;
+      if (!chat) degradations.push({ stage: "query_expansion", reason: "model_not_configured" });
+      const expansion = await expandQuery(
+        { query: request.query, queryExpansion: true, strategy: request.strategy ?? "deep" },
+        {
+          maxQueries,
+          signal,
+          ...(chat === null ? {} : {
+            modelExpander: async (query, expansionSignal) => {
+              modelCalls += 1;
+              const completion = await chat.complete([
+                { role: "system", content: "Rewrite the search query conservatively. Return strict JSON {\"queries\":[\"...\"]}." },
+                { role: "user", content: query },
+              ], { signal: expansionSignal, maxTokens: 300, json: true });
+              return completion.text;
+            },
+          }),
+        },
+      );
+      expansionMetadata = {
+        language: expansion.language,
+        queries: expansion.queries.map((query) => ({
+          query: query.query,
+          kind: query.kind,
+          weight: query.weight,
+          source: query.source,
+        })),
+        skippedReasons: expansion.skippedReasons,
+      };
+      queries = expansion.queries.map((query, index) => ({
+        query: query.query,
+        id: `q${index + 1}`,
+        kind: index === 0 ? "original" : query.kind === "rewrite" ? "rewrite" : "expanded",
+        weight: query.weight,
+        queryIndex: index + 1,
+        round: 1,
+      }));
+    } else {
+      const chat = this.deps.models.chatModel(request.chatModelId);
+      modelCalls += 1;
+      const rewritten = await rewriteQuery(chat, request.query, maxQueries, signal);
+      const seen = new Set<string>();
+      const unique = [request.query, ...rewritten]
+        .map((query) => query.trim())
+        .filter((query) => {
+          const identity = normalizeQueryIdentity(query);
+          if (!identity || seen.has(identity)) return false;
+          seen.add(identity);
+          return true;
+        })
+        .slice(0, maxQueries);
+      queries = unique.map((query, index) => {
+        const queryIndex = index + 1;
+        return {
+          query,
+          id: `q${queryIndex}`,
+          kind: queryIndex === 1 ? "original" as const : "rewrite" as const,
+          weight: queryIndex === 1 ? 1 : 0.8,
+          queryIndex,
+          round: 1,
+        };
+      });
+    }
+    const roundsPlanned = maxRounds > 1 && queries.length > 1 ? 2 : 1;
+    const plannedQueries = queries.map((query, index) => ({
+      ...query,
+      round: roundsPlanned === 1 ? 1 : index === 0 ? 1 : 2,
+    }));
+    return {
+      queries: plannedQueries,
+      ...(expansionMetadata ? { expansionMetadata } : {}),
+      degradations,
+      modelCalls,
+      maxQueries,
+      maxRounds,
+      roundsPlanned,
+    };
+  }
+
+  /** Owns one absolute deadline for Deep planning and every sub-query. */
   private async runDeep(
+    request: SearchRequest,
+    runtimes: ProviderRuntime[],
+    externalSignal: AbortSignal,
+    taskId: string,
+    skippedByHealth: readonly SearchErrorSummary[] = [],
+    beforeRequest?: (providerId: string, url: string) => void,
+    onEvent?: (event: SearchExecutionEvent) => void,
+    preparedPlan?: DeepQueryPlan,
+    requestDeadlineAtMs?: number,
+  ): Promise<SearchResponse> {
+    const deadlineAtMs = requestDeadlineAtMs ?? Date.now() + (request.timeoutMs ?? this.deps.settings.get().defaults.timeoutMs);
+    const deadlineController = new AbortController();
+    const signal = AbortSignal.any([externalSignal, deadlineController.signal]);
+    const timer = deadlineAtMs <= Date.now()
+      ? null
+      : setTimeout(() => deadlineController.abort(new Error("Search deadline exceeded")), Math.max(1, deadlineAtMs - Date.now()));
+    timer?.unref();
+    if (timer === null) deadlineController.abort(new Error("Search deadline exceeded"));
+    try {
+      return await this.executeDeepPlan(request, runtimes, signal, taskId, deadlineAtMs, skippedByHealth, beforeRequest, onEvent, preparedPlan);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  /** Executes a normalized Deep plan; all sub-queries share the caller's deadline. */
+  private async executeDeepPlan(
     request: SearchRequest,
     runtimes: ProviderRuntime[],
     signal: AbortSignal,
     taskId: string,
+    deadlineAtMs: number,
     skippedByHealth: readonly SearchErrorSummary[] = [],
     beforeRequest?: (providerId: string, url: string) => void,
+    onEvent?: (event: SearchExecutionEvent) => void,
+    preparedPlan?: DeepQueryPlan,
   ): Promise<SearchResponse> {
-    const chat = this.deps.models.chatModel(request.chatModelId);
-    const rewritten = await rewriteQuery(chat, request.query, 3, signal);
-    const queries = rewritten.slice(0, 3);
+    const plan = preparedPlan ?? await this.prepareDeepPlan(request, signal);
+    const { queries: plannedQueries, expansionMetadata, roundsPlanned, maxQueries, maxRounds } = plan;
+    const queries = plannedQueries;
+    const deepDegradations = plan.degradations;
+    const modelCalls = plan.modelCalls;
     const deps = this.engineDeps();
     deps.runtimes = runtimes;
 
@@ -773,25 +1241,88 @@ export class SearchService {
     // `status: "failed"` is NOT a usable result: it means every provider for
     // that query failed. Treating it as valid is how a deep search used to
     // report `completed` with zero results.
-    const outcomes = await Promise.all(
-      queries.map(async (query, index) => {
+    const maxProviderQueryCalls = 32;
+    const maxHttpRequests = 64;
+    const deadline = deadlineAtMs;
+    let providerQueryCalls = 0;
+    let httpRequests = 0;
+    let budgetExhausted = false;
+    const outcomes: Array<{
+      query: (typeof plannedQueries)[number];
+      index: number;
+      response: SearchResponse | null;
+      error?: unknown;
+    }> = [];
+    const gatedBeforeRequest = (providerId: string, url: string): void => {
+      beforeRequest?.(providerId, url);
+      if (httpRequests >= maxHttpRequests) {
+        budgetExhausted = true;
+        throw new SearchHubError("rate_limited", "Deep search HTTP request budget exhausted");
+      }
+      httpRequests += 1;
+    };
+
+    for (let round = 1; round <= roundsPlanned; round += 1) {
+      if (signal.aborted || Date.now() >= deadline) break;
+      const roundQueries = plannedQueries.filter((query) => query.round === round);
+      const allocations: Array<{ query: (typeof plannedQueries)[number]; runtimes: ProviderRuntime[] }> = [];
+      for (const queryInfo of roundQueries) {
+        const remaining = maxProviderQueryCalls - providerQueryCalls;
+        if (remaining <= 0) {
+          budgetExhausted = true;
+          break;
+        }
+        const queryRuntimes = runtimes.slice(0, Math.min(runtimes.length, remaining, 8));
+        providerQueryCalls += queryRuntimes.length;
+        allocations.push({ query: queryInfo, runtimes: queryRuntimes });
+      }
+      const roundOutcomes = await Promise.all(allocations.map(async ({ query: queryInfo, runtimes: queryRuntimes }) => {
         try {
           const response = await executeSearch(
-            deps,
-            { ...request, query, mode: "rrf", summarize: false, timeoutMs: request.timeoutMs },
-            { signal, taskId, ...(beforeRequest === undefined ? {} : { beforeRequest }) },
+            { ...deps, runtimes: queryRuntimes },
+            {
+              ...request,
+              query: queryInfo.query,
+              mode: "rrf",
+              summarize: false,
+              timeoutMs: Math.max(1, deadline - Date.now()),
+            },
+            {
+              signal,
+              taskId,
+              beforeRequest: gatedBeforeRequest,
+              ...(this.deps.resourceSlots === undefined ? {} : { providerSlot: this.deps.resourceSlots }),
+              ...(onEvent === undefined ? {} : {
+                onEvent: (event) => {
+                  if (event.type !== "meta") onEvent(event);
+                },
+              }),
+            },
           );
-          return { query, index, response };
+          return { query: queryInfo, index: queryInfo.queryIndex - 1, response };
         } catch (error) {
-          return { query, index, response: null, error };
+          return { query: queryInfo, index: queryInfo.queryIndex - 1, response: null, error };
         }
-      }),
-    );
+      }));
+      outcomes.push(...roundOutcomes);
+    }
+    const deepBudget: NonNullable<SearchResponse["deepBudget"]> = {
+      maxQueries,
+      maxRounds,
+      maxProviderQueryCalls,
+      maxHttpRequests,
+      queriesPlanned: plannedQueries.length,
+      roundsPlanned,
+      providerQueryCalls,
+      httpRequests,
+      modelCalls,
+      budgetExhausted,
+    };
 
     // Indexed rather than matched by query text: two rewrites can be identical,
     // and matching by string would then mark both as succeeded together.
     const succeeded = outcomes.filter(
-      (outcome): outcome is { query: string; index: number; response: SearchResponse } =>
+      (outcome): outcome is { query: (typeof queries)[number]; index: number; response: SearchResponse } =>
         outcome.response !== null && outcome.response.status !== "failed",
     );
     const succeededIndexes = new Set(succeeded.map((outcome) => outcome.index));
@@ -810,8 +1341,8 @@ export class SearchService {
           providerId: outcome.response?.errors[0]?.providerId ?? "deep-query",
           providerName: "Deep search",
           code,
-          message: `Query "${outcome.query}" failed: ${detail}`,
-          query: outcome.query,
+          message: `Query "${outcome.query.query}" failed: ${detail}`,
+          query: outcome.query.query,
         };
       });
 
@@ -839,11 +1370,14 @@ export class SearchService {
       // A parked source is a reason the rewrites failed, and the caller is
       // entitled to see it here rather than only in REST's generic error.
       const failures = [...queryFailures(), ...skippedByHealth];
+      if (isDeadlineAbort(signal)) {
+        failures.push({ providerId: "engine", providerName: "Search Hub", code: "timeout", message: "Search deadline exceeded" });
+      }
       return {
         taskId,
         query: request.query,
         mode: "deep",
-        status: "failed",
+        status: isCancellationAbort(signal) ? "cancelled" : "failed",
         results: [],
         stats: {
           rawCount: 0,
@@ -853,44 +1387,125 @@ export class SearchService {
           rerankApplied: false,
           embeddingApplied: false,
           summaryApplied: false,
-          partial: true,
-          degraded: false,
-          timing: { totalMs: 0, fanoutMs: 0, fusionMs: 0 },
-          
-        },
+        partial: true,
+        degraded: false,
+        timing: { totalMs: 0, fanoutMs: 0, fusionMs: 0 },
+        funnel: emptyFunnel(),
+        truncationReasons: budgetExhausted ? [{ reason: "deep_budget", count: 1 }] : [],
+      },
         errors: failures,
         failedSources: failures.map((item) => ({ id: item.providerId, code: item.code })),
-        debug: { rewrittenQueries: queries },
+        ...(expansionMetadata ? { queryExpansion: expansionMetadata } : {}),
+        deepBudget,
+        ...(deepDegradations.length > 0 ? { degradations: deepDegradations } : {}),
+        debug: { rewrittenQueries: queries.map((query) => query.query) },
       };
     }
 
     const valid = succeeded.map((outcome) => outcome.response);
-
-    const merged = new Map<string, SearchResult>();
-    for (const response of valid) {
-      for (const result of response.results) {
-        const existing = merged.get(result.url);
-        if (!existing) {
-          merged.set(result.url, { ...result, sources: [...result.sources] });
-          continue;
-        }
-        const sources = [...existing.sources];
+    const deepCandidates: CandidateResult[] = [];
+    let invalidDropped = 0;
+    let rawPoolTruncated = 0;
+    for (const outcome of succeeded) {
+      invalidDropped += outcome.response.stats.funnel?.invalidDropped ?? 0;
+      const providerResults = outcome.response.debug?.perProviderResults?.length
+        ? outcome.response.debug.perProviderResults
+        : [{ providerId: outcome.response.results[0]?.provider ?? "unknown", providerName: outcome.response.results[0]?.providerName ?? "unknown", results: outcome.response.results }];
+      const providerCandidates: CandidateResult[][] = providerResults.map((provider) => provider.results.map((result) => {
+        const bestByProvider = new Map<string, (typeof result.sources)[number]>();
         for (const source of result.sources) {
-          if (!sources.some((item) => item.providerId === source.providerId && item.rank === source.rank)) {
-            sources.push(source);
-          }
+          const previous = bestByProvider.get(source.providerId);
+          if (!previous || source.rank < previous.rank) bestByProvider.set(source.providerId, source);
         }
-        merged.set(result.url, {
-          ...existing,
-          score: existing.score + result.score,
-          sources,
+        const bestSources = [...bestByProvider.values()];
+        const fallbackSource = result.sources[0] ?? {
+          providerId: result.provider,
+          providerName: result.providerName,
+          providerType: result.providerType,
+          rank: 1,
+          url: result.url,
+        };
+        const primary = bestSources[0] ?? fallbackSource;
+        const queryOrigins: SearchQueryOrigin[] = bestSources.map((source) => ({
+          queryId: outcome.query.id,
+          query: outcome.query.query,
+          queryIndex: outcome.query.queryIndex,
+          kind: outcome.query.kind,
+          round: outcome.query.round,
+          weight: outcome.query.weight,
+          providerId: source.providerId,
+          rank: source.rank,
+          score: 1 / (60 + Math.max(1, source.rank)),
+        }));
+        return {
+          title: result.title,
+          url: result.url,
+          snippet: result.snippet,
+          ...(result.publishedAt === undefined ? {} : { publishedAt: result.publishedAt }),
+          ...(result.language === undefined ? {} : { language: result.language }),
+          ...(result.upstream === undefined ? {} : { upstream: result.upstream }),
+          ...(result.upstreamRank === undefined ? {} : { upstreamRank: result.upstreamRank }),
+          providerId: primary.providerId,
+          providerName: primary.providerName,
+          providerType: primary.providerType,
+          rank: primary.rank,
+          retrievedAt: result.retrievedAt,
+          sources: result.sources.map((source) => ({ ...source })),
+          queryOrigins,
+        } satisfies CandidateResult;
+      }));
+      for (const list of providerCandidates) {
+        list.sort((left, right) => {
+          if (left.rank !== right.rank) return left.rank - right.rank;
+          const leftUrl = normalizeUrl(left.url) ?? left.url;
+          const rightUrl = normalizeUrl(right.url) ?? right.url;
+          return leftUrl < rightUrl ? -1 : leftUrl > rightUrl ? 1 : 0;
         });
       }
+      const queryPool: CandidateResult[] = [];
+      for (let index = 0; queryPool.length < 400; index += 1) {
+        let appended = false;
+        for (const list of providerCandidates) {
+          const candidate = list[index];
+          if (!candidate) continue;
+          queryPool.push(candidate);
+          appended = true;
+          if (queryPool.length === 400) break;
+        }
+        if (!appended) break;
+      }
+      rawPoolTruncated += providerCandidates.reduce((sum, list) => sum + list.length, 0) - queryPool.length;
+      deepCandidates.push(...queryPool);
     }
-
-    const results = [...merged.values()].sort((a, b) => b.score - a.score).slice(0, request.limit ?? 20);
-    const maxScore = Math.max(0.000001, ...results.map((item) => item.score));
-    for (const result of results) result.score = Number((result.score / maxScore).toFixed(6));
+    const deduped = dedupeResults(deepCandidates);
+    const fused = fuseLayeredRrf(
+      deduped.results,
+      queries.map((query) => ({ id: query.id, weight: query.weight })),
+    );
+    const candidateSelected = fused.slice(0, 200);
+    const candidateTruncatedCount = deduped.results.length - candidateSelected.length;
+    const results: SearchResult[] = candidateSelected.slice(0, request.limit ?? 20).map((item) => ({
+      id: item.normalizedUrl,
+      title: item.title,
+      url: item.url,
+      snippet: item.snippet,
+      source: item.sources
+        .map((source) => source.providerName)
+        .filter((value, index, array) => array.indexOf(value) === index)
+        .join(" · "),
+      provider: item.providerId,
+      providerType: item.providerType,
+      providerName: item.providerName,
+      ...(item.publishedAt === undefined ? {} : { publishedAt: item.publishedAt }),
+      retrievedAt: item.retrievedAt,
+      score: Number(item.deepScore.toFixed(6)),
+      fusionScore: Number(item.deepScore.toFixed(6)),
+      ...(item.language === undefined ? {} : { language: item.language }),
+      ...(item.upstream === undefined ? {} : { upstream: item.upstream }),
+      ...(item.upstreamRank === undefined ? {} : { upstreamRank: item.upstreamRank }),
+      sources: item.sources,
+      queryOrigins: item.queryOrigins,
+    }));
 
     const base = valid[0]!;
 
@@ -907,61 +1522,128 @@ export class SearchService {
       seenErrors.add(key);
       errors.push(item);
     }
+    if (isDeadlineAbort(signal)) {
+      errors.push({ providerId: "engine", providerName: "Search Hub", code: "timeout", message: "Search deadline exceeded" });
+    }
     // A parked source is a failure of this search even when every rewrite
     // succeeded: the caller asked for N sources and got N-1.
     const anyFailure =
       failed.length > 0 ||
       skippedByHealth.length > 0 ||
       valid.some((response) => response.status === "partial");
+    const exactDuplicateDropped = deduped.dropped.filter((item) => item.reason === "exact_url").length;
+    const nearDuplicateDropped = deduped.dropped.filter((item) => item.reason === "near_title").length;
+    const funnel: SearchFunnel = {
+      rawReceived: invalidDropped + deepCandidates.length,
+      invalidDropped,
+      eligible: deepCandidates.length,
+      exactDuplicateDropped,
+      nearDuplicateDropped,
+      dedupedCount: deduped.results.length,
+      candidateTruncatedCount,
+      candidateSelectedCount: candidateSelected.length,
+      rankingInputCount: candidateSelected.length,
+      rerankInputCount: 0,
+      returnedCount: results.length,
+    };
+    const truncationReasons: SearchTruncationReason[] = [];
+    if (rawPoolTruncated > 0) truncationReasons.push({ reason: "raw_pool_limit", count: rawPoolTruncated });
+    if (candidateTruncatedCount > 0) truncationReasons.push({ reason: "candidate_pool_limit", count: candidateTruncatedCount });
+    if (budgetExhausted) truncationReasons.push({ reason: "deep_budget", count: 1 });
+    const perProviderResults = new Map<string, { providerId: string; providerName: string; results: SearchResult[] }>();
+    for (const response of valid) {
+      for (const providerResults of response.debug?.perProviderResults ?? []) {
+        const target = perProviderResults.get(providerResults.providerId) ?? {
+          providerId: providerResults.providerId,
+          providerName: providerResults.providerName,
+          results: [],
+        };
+        const seen = new Set(target.results.map((result) => result.id));
+        for (const result of providerResults.results) {
+          if (seen.has(result.id)) continue;
+          seen.add(result.id);
+          target.results.push(result);
+        }
+        perProviderResults.set(providerResults.providerId, target);
+      }
+    }
     return {
       ...base,
       query: request.query,
       mode: "deep",
-      status: anyFailure ? "partial" : "completed",
+      status: isCancellationAbort(signal) ? "cancelled" : isDeadlineAbort(signal) ? "failed" : anyFailure ? "partial" : "completed",
       results,
       stats: {
         ...base.stats,
-        rawCount: valid.reduce((sum, response) => sum + response.stats.rawCount, 0),
-        dedupedCount: results.length,
-        fusedCount: results.length,
+        rawCount: funnel.rawReceived,
+        dedupedCount: funnel.dedupedCount,
+        fusedCount: candidateSelected.length,
         providers: [...providerStats.values()],
         partial: errors.length > 0,
         timing: { ...base.stats.timing, totalMs: 0 },
+        funnel,
+        truncationReasons,
       },
       failedSources: errors.map((item) => ({ id: item.providerId, code: item.code })),
       errors,
+      ...(expansionMetadata ? { queryExpansion: expansionMetadata } : {}),
+      deepBudget,
+      ...(deepDegradations.length > 0 ? { degradations: deepDegradations } : {}),
       debug: {
         ...base.debug,
-        rewrittenQueries: queries,
-        perProviderResults: base.debug?.perProviderResults,
+        rewrittenQueries: queries.map((query) => query.query),
+        perProviderResults: [...perProviderResults.values()],
       },
     };
+  }
+
+  private async withResourceSlot<T>(
+    signal: AbortSignal,
+    deadlineAtMs: number,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    if (Date.now() >= deadlineAtMs) {
+      throw new SearchHubError("timeout", "Search deadline exceeded before model stage", { status: 504, retryable: true });
+    }
+    if (!this.deps.resourceSlots) return operation();
+    const release = await this.deps.resourceSlots.acquire(signal, deadlineAtMs);
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
   }
 
   private async applyEmbedding(
     response: SearchResponse,
     request: SearchRequest,
-    _signal: AbortSignal,
+    signal: AbortSignal,
+    deadlineAtMs: number,
   ): Promise<SearchResponse> {
+    if (signal.aborted) return response;
     const started = Date.now();
     try {
-      const embedding = this.deps.models.embeddingModel(request.embeddingModelId);
-      const reranked = await rerankWithEmbeddings(
-        embedding,
-        request.query,
-        response.results,
-        request.limit ?? 20,
-      );
-      return {
-        ...response,
-        results: reranked,
-        stats: {
-          ...response.stats,
-          embeddingApplied: true,
-          timing: { ...response.stats.timing, embeddingMs: Date.now() - started },
-        },
-      };
+      return await this.withResourceSlot(signal, deadlineAtMs, async () => {
+        const embedding = this.deps.models.embeddingModel(request.embeddingModelId);
+        const reranked = await rerankWithEmbeddings(
+          embedding,
+          request.query,
+          response.results,
+          response.results.length,
+          signal,
+        );
+        return {
+          ...response,
+          results: reranked,
+          stats: {
+            ...response.stats,
+            embeddingApplied: true,
+            timing: { ...response.stats.timing, embeddingMs: Date.now() - started },
+          },
+        };
+      });
     } catch (error) {
+      if (signal.aborted || (error instanceof SearchHubError && (error.code === "timeout" || error.code === "rate_limited"))) throw error;
       return this.withWarning(response, "embedding", error, "embeddingMs", started);
     }
   }
@@ -969,37 +1651,50 @@ export class SearchService {
   private async applyRerank(
     response: SearchResponse,
     request: SearchRequest,
-    _signal: AbortSignal,
+    signal: AbortSignal,
+    deadlineAtMs: number,
   ): Promise<SearchResponse> {
+    if (signal.aborted) return response;
     const started = Date.now();
     try {
-      const rerank = this.deps.models.rerankModel(request.rerankModelId);
-      const documents = response.results.map((result) => ({
-        id: result.url,
-        text: `${result.title}\n${result.snippet}`,
-      }));
-      if (documents.length === 0) {
-        return { ...response, stats: { ...response.stats, rerankApplied: true } };
-      }
-      const ranked = await rerank.rerank(request.query, documents, request.limit ?? 20);
-      const index = new Map(response.results.map((result) => [result.url, result] as const));
-      const reordered = ranked.results
-        .map((item) => {
-          const result = index.get(item.id);
-          if (!result) return null;
-          return { ...result, rerankScore: item.score };
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null);
-      return {
-        ...response,
-        results: reordered,
-        stats: {
-          ...response.stats,
-          rerankApplied: true,
-          timing: { ...response.stats.timing, rerankMs: Date.now() - started },
-        },
-      };
+      return await this.withResourceSlot(signal, deadlineAtMs, async () => {
+        const rerank = this.deps.models.rerankModel(request.rerankModelId);
+        const documents = response.results.map((result) => ({
+          id: result.url,
+          text: `${result.title}\n${result.snippet}`,
+        }));
+        if (documents.length === 0) {
+          return { ...response, stats: { ...response.stats, rerankApplied: true } };
+        }
+        const before = response.results.slice(0, 100);
+        const ranked = await rerank.rerank(request.query, documents, documents.length, signal);
+        const index = new Map(response.results.map((result) => [result.url, result] as const));
+        const reordered = ranked.results
+          .map((item) => {
+            const result = index.get(item.id);
+            if (!result) return null;
+            return { ...result, rerankScore: item.score };
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+        return {
+          ...response,
+          results: reordered,
+          debug: {
+            ...response.debug,
+            rerankComparison: { before, after: reordered.slice(0, 100) },
+          },
+          stats: {
+            ...response.stats,
+            rerankApplied: true,
+            funnel: response.stats.funnel
+              ? { ...response.stats.funnel, rerankInputCount: response.stats.funnel.candidateSelectedCount }
+              : undefined,
+            timing: { ...response.stats.timing, rerankMs: Date.now() - started },
+          },
+        };
+      });
     } catch (error) {
+      if (signal.aborted || (error instanceof SearchHubError && (error.code === "timeout" || error.code === "rate_limited"))) throw error;
       return this.withWarning(response, "rerank", error, "rerankMs", started);
     }
   }
@@ -1009,6 +1704,7 @@ export class SearchService {
     request: SearchRequest,
     signal: AbortSignal,
   ): Promise<SearchResponse> {
+    if (response.deepBudget) response.deepBudget.modelCalls += 1;
     const started = Date.now();
     try {
       const chat = this.deps.models.chatModel(request.chatModelId);
