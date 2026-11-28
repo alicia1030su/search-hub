@@ -167,10 +167,17 @@ export class WebReadService {
     }
     const cache = context.cache ?? this.options.cache;
     const bypass = input.skipCache === true || input.refresh === true;
+    const canWrite = input.skipCache !== true;
     let key: string | null = null;
-    if (cache && !bypass) {
+    if (cache && canWrite) {
       try {
         key = buildWebpageCacheKey(input);
+      } catch (error) {
+        this.warn("webpage cache key construction failed", error);
+      }
+    }
+    if (cache && !bypass && key) {
+      try {
         const hit = cache.getJson<unknown>(key);
         if (hit && isCachedWebpageRead(hit.response)) return hit.response;
       } catch (error) {
@@ -185,7 +192,7 @@ export class WebReadService {
         maxContentChars: input.maxContentChars,
         maxHtmlBytes: input.maxHtmlBytes,
       });
-      if (cache && result.readStatus === "ok") {
+      if (cache && canWrite && result.readStatus === "ok") {
         try {
           const writeKey = key ?? buildWebpageCacheKey(input);
           cache.putJson(writeKey, result, this.options.ttlSeconds!, "web_read", result.readStatus);

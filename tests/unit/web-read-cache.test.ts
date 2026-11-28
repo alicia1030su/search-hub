@@ -158,6 +158,37 @@ describe("WebReadService SQLite cache", () => {
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 
+  it("refresh bypasses an existing hit and overwrites the same key with fresh ok content", async () => {
+    const cache = cacheAt(() => Date.now());
+    const firstFetch = fakeFetch(page("First version"));
+    const service = new WebReadService({ cache, logger });
+    await read(service, firstFetch);
+    const refreshFetch = fakeFetch(page("Refreshed version"));
+    const refreshed = await read(service, refreshFetch, "https://example.com/start", { refresh: true });
+    expect(refreshed.title).toBe("Refreshed version");
+    expect(cache.totals().entries).toBe(1);
+    const cached = await read(service, refreshFetch);
+    expect(cached.title).toBe("Refreshed version");
+    expect(refreshFetch).toHaveBeenCalledTimes(1);
+    expect(handle!.sqlite.prepare("SELECT COUNT(*) AS n FROM search_cache").get()).toEqual({ n: 1 });
+  });
+
+  it("skipCache takes precedence over refresh: no read, no random-key write and the old row stays unchanged", async () => {
+    const cache = cacheAt(() => Date.now());
+    const service = new WebReadService({ cache, logger });
+    await read(service, fakeFetch(page("Original version")));
+    const skippedFetch = fakeFetch(page("Skipped version"));
+    const skipped = await read(service, skippedFetch, "https://example.com/start", { skipCache: true, refresh: true });
+    expect(skipped.title).toBe("Skipped version");
+    expect(cache.totals().entries).toBe(1);
+    expect(handle!.sqlite.prepare("SELECT response_json FROM search_cache").get()).toEqual({
+      response_json: expect.stringContaining("Original version"),
+    });
+    const hitFetch = fakeFetch(page("Must not fetch"));
+    await expect(read(service, hitFetch)).resolves.toMatchObject({ title: "Original version" });
+    expect(hitFetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["login", "<!doctype html><title>Login</title><p>Please sign in to continue.</p>"],
     ["captcha", `<!doctype html><title>Verify you are human</title><form><input name="response"></form>`],
