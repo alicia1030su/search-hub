@@ -33,6 +33,20 @@ function replaceCaptureMarkersWithScreenshots(text: string) {
   );
 }
 
+function replaceScreenshotsWithCaptureMarkers(text: string, version: string) {
+  return text.replace(
+    /!\[[^\]]*\]\((?:\.\/)?docs\/screenshots\/v0118\/([^)]+)\)/g,
+    (_match, file: string) => captureComment(file, version),
+  );
+}
+
+function finalReadmeFixture(text: string) {
+  return replaceCaptureMarkersWithScreenshots(text).replace(
+    /!\[[^\]]*\]\((?:\.\/)?docs\/screenshots\/v0118\/([^)]+)\)/g,
+    (_match, file: string) => `![screenshot](./docs/screenshots/v0118/${file})`,
+  );
+}
+
 function finalScreenshotRoot(): string {
   const root = mkdtempSync(join(tmpdir(), "search-hub-readme-final-"));
   temporary.push(root);
@@ -57,17 +71,19 @@ describe("README consistency gate", () => {
 
   it("accepts interim README content when auto mode resolves to interim", () => {
     const { pkg, zh, en } = actualReadmes();
+    const interimZh = replaceScreenshotsWithCaptureMarkers(zh, pkg.version);
+    const interimEn = replaceScreenshotsWithCaptureMarkers(en, pkg.version);
     const root = mkdtempSync(join(tmpdir(), "search-hub-readme-auto-interim-"));
     temporary.push(root);
     const mode = resolveReadmeMode({ root, requested: "auto" });
     expect(mode).toBe("interim");
-    expect(checkReadmeConsistency({ zh, en, version: pkg.version, mode, root })).toEqual([]);
+    expect(checkReadmeConsistency({ zh: interimZh, en: interimEn, version: pkg.version, mode, root })).toEqual([]);
   });
 
   it("accepts final README content when auto mode resolves to final", () => {
     const { pkg, zh, en } = actualReadmes();
-    const finalZh = replaceCaptureMarkersWithScreenshots(zh);
-    const finalEn = replaceCaptureMarkersWithScreenshots(en);
+    const finalZh = finalReadmeFixture(zh);
+    const finalEn = finalReadmeFixture(en);
     const root = finalScreenshotRoot();
     const mode = resolveReadmeMode({ root, requested: "auto" });
     expect(mode).toBe("final");
@@ -107,8 +123,8 @@ describe("README consistency gate", () => {
 
   it("requires exactly four interim placeholders and no screenshot links", () => {
     const { pkg, zh, en } = actualReadmes();
-    const interimZh = zh;
-    const interimEn = en;
+    const interimZh = replaceScreenshotsWithCaptureMarkers(zh, pkg.version);
+    const interimEn = replaceScreenshotsWithCaptureMarkers(en, pkg.version);
     const missingOne = interimZh.replace(captureComment("search-lab.png", pkg.version), "");
     expect(checkReadmeConsistency({ zh: missingOne, en: interimEn, version: pkg.version, mode: "interim" }).join("\n"))
       .toContain("exactly 4 CAPTURE_REQUIRED");
@@ -122,11 +138,13 @@ describe("README consistency gate", () => {
 
   it("requires zero placeholders and four real files in final mode", () => {
     const { pkg, zh, en } = actualReadmes();
-    const finalZh = replaceCaptureMarkersWithScreenshots(zh);
-    const finalEn = replaceCaptureMarkersWithScreenshots(en);
+    const finalZh = finalReadmeFixture(zh);
+    const finalEn = finalReadmeFixture(en);
+    const interimZh = replaceScreenshotsWithCaptureMarkers(zh, pkg.version);
+    const interimEn = replaceScreenshotsWithCaptureMarkers(en, pkg.version);
     const root = finalScreenshotRoot();
     expect(checkReadmeConsistency({ zh: finalZh, en: finalEn, version: pkg.version, mode: "final", root })).toEqual([]);
-    expect(checkReadmeConsistency({ zh, en, version: pkg.version, mode: "final", root }).join("\n"))
+    expect(checkReadmeConsistency({ zh: interimZh, en: interimEn, version: pkg.version, mode: "final", root }).join("\n"))
       .toContain("0 CAPTURE_REQUIRED");
     rmSync(join(root, "docs", "screenshots", "v0118", "dashboard.png"));
     expect(checkReadmeConsistency({ zh: finalZh, en: finalEn, version: pkg.version, mode: "final", root }).join("\n"))
@@ -135,8 +153,8 @@ describe("README consistency gate", () => {
 
   it("rejects old, duplicate, and out-of-scope screenshot links in final mode", () => {
     const { pkg, zh, en } = actualReadmes();
-    const finalZh = replaceCaptureMarkersWithScreenshots(zh);
-    const finalEn = replaceCaptureMarkersWithScreenshots(en);
+    const finalZh = finalReadmeFixture(zh);
+    const finalEn = finalReadmeFixture(en);
     const root = mkdtempSync(join(tmpdir(), "search-hub-readme-paths-"));
     temporary.push(root);
     const screenshotDir = join(root, "docs", "screenshots", "v0118");
