@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { listArchiveEntries, listTarModes } from "./archive-audit.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SLUG = "alicia1030su/search-hub";
@@ -304,10 +305,7 @@ for (const asset of ALL_EXPECTED) {
   const path = join(DIR, asset);
   if (!existsSync(path)) continue;
   try {
-    const listing =
-      asset.endsWith(".zip")
-        ? execFileSync("unzip", ["-Z1", path], { encoding: "utf8" })
-        : execFileSync("tar", ["-tzf", path], { encoding: "utf8" });
+    const listing = listArchiveEntries(asset, { cwd: DIR });
     const entries = listing.split("\n").map((line) => line.trim()).filter(Boolean);
     const unsafe = entries.filter(
       (entry) => entry.startsWith("/") || entry.split("/").includes("..") || /^[a-zA-Z]:/.test(entry),
@@ -328,7 +326,7 @@ if (tarList) {
   const path = join(DIR, tarList);
   if (existsSync(path)) {
     try {
-      const verbose = execFileSync("tar", ["-tvzf", path], { encoding: "utf8" });
+      const verbose = listTarModes(tarList, { cwd: DIR });
       const launcher = verbose.split("\n").find((line) => line.includes("bin/search-hub") && !line.includes(".mjs"));
       check(
         "linux launcher is executable",
@@ -358,7 +356,7 @@ if (cliTarList) {
   const path = join(DIR, cliTarList);
   if (existsSync(path)) {
     try {
-      const verbose = execFileSync("tar", ["-tvzf", path], { encoding: "utf8" });
+      const verbose = listTarModes(cliTarList, { cwd: DIR });
       const executable = verbose.split("\n").find((line) => /(?:^|\s)\.\/shub$/.test(line.trim()));
       check("linux CLI is executable", Boolean(executable && executable.startsWith("-rwx")), executable?.slice(0, 40) ?? "not found");
       const setuid = verbose.split("\n").filter((line) => /^-...s|^-......s/.test(line) || line.includes(" SUID "));
