@@ -55,7 +55,7 @@ describe("webpage cache identity", () => {
   it("normalizes URLs without credentials or fragments", () => {
     expect(normalizeWebpageCacheUrl("HTTPS://EXAMPLE.COM:443/a/?b=2&utm_source=news&a=1#token=secret")).toBe("https://example.com/a?a=1&b=2");
     expect(normalizeWebpageCacheUrl("https://example.com")).toBe(normalizeWebpageCacheUrl("https://example.com/"));
-    expect(() => normalizeWebpageCacheUrl("https://user:pass@example.com/")).toThrow(TypeError);
+    expect(() => normalizeWebpageCacheUrl("https://user:pass@example.com/")).toThrow(/without credentials/);
   });
 
   it("changes keys for read mode, content limits and extractor/classifier versions", () => {

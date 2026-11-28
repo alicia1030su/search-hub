@@ -25,7 +25,7 @@ const CREDENTIAL_QUERY_KEY = /^(?:api_?key|token|access_?token|auth|authorizatio
 export function normalizeWebpageCacheUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl);
   if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
-    throw new TypeError("Webpage URL must use HTTP(S) without credentials");
+    throw new SearchHubError("validation_error", "Webpage URL must use HTTP(S) without credentials", { status: 400 });
   }
   if (hasCredentialQuery(parsed)) {
     throw new SearchHubError("validation_error", "Credential-bearing webpage URLs are not allowed", { status: 400 });

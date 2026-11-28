@@ -109,6 +109,14 @@ describe("MCP fetch_webpage integration", () => {
     expect(result.payload["content"]).toContain("# Readable page");
   });
 
+  it("rejects credential URLs before fetching through MCP", async () => {
+    const harness = await createHarness();
+    const result = await mcpWebpageCall(harness, "https://user:pass@example.com/");
+    expect(result.isError).toBe(true);
+    expect(result.payload).toMatchObject({ error: { code: "webpage_read_failed" } });
+    expect(harness.ctx.fetch).not.toHaveBeenCalled();
+  });
+
   it("preserves classified 422 results as MCP tool results", async () => {
     const harness = await createHarness(response("<html><head><title>Login</title></head><body><form action='/login'><input type='password'></form></body></html>"));
     const result = await mcpWebpageCall(harness, "https://example.com/private");
@@ -162,6 +170,33 @@ describe("POST /api/web/read", () => {
     expect(result.json().content).toContain("# Readable page");
     expect(result.json().content).not.toContain("<article>");
     expect(harness.ctx.fetch).toHaveBeenCalledWith("https://example.com/start", expect.objectContaining({ timeoutMs: 2000, maxBytes: 2 * 1024 * 1024 }));
+  });
+
+  it("bypasses a cached page when refresh is requested", async () => {
+    const harness = await createHarness();
+    const first = await harness.app.inject({
+      method: "POST",
+      url: "/api/web/read",
+      cookies: { sh_session: harness.cookie },
+      payload: { url: "https://example.com/" },
+    });
+    expect(first.statusCode).toBe(200);
+    const cached = await harness.app.inject({
+      method: "POST",
+      url: "/api/web/read",
+      cookies: { sh_session: harness.cookie },
+      payload: { url: "https://example.com/" },
+    });
+    expect(cached.statusCode).toBe(200);
+    expect(harness.ctx.fetch).toHaveBeenCalledTimes(1);
+    const refreshed = await harness.app.inject({
+      method: "POST",
+      url: "/api/web/read",
+      cookies: { sh_session: harness.cookie },
+      payload: { url: "https://example.com/", refresh: true },
+    });
+    expect(refreshed.statusCode).toBe(200);
+    expect(harness.ctx.fetch).toHaveBeenCalledTimes(2);
   });
 
   it("returns 422 with structured reasonCode for unavailable pages", async () => {
