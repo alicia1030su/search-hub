@@ -1,5 +1,47 @@
 # 发布就绪报告
 
+## v0.1.18 Stable（2026-11-29）
+
+> 本节只记录已经执行并取得的最终事实。状态词使用 `PASS`、`FAIL`、`BLOCKED`、`NOT TESTED`、`NOT IMPLEMENTED`；未公开的过程失败单独保留，不计入 Stable PASS。
+
+| 项 | 状态 |
+|---|---|
+| 发布源与不可变 tag | PASS：`main` commit `3890dec1f41f6e05ff74e6362cf594e889df59a2`；annotated tag `v0.1.18` → tag object `914dff1bb25ab360f4144b8a5b78b45cf6d0f10a` → 该 commit，类型为 `tag`，发布后未移动 |
+| 五条 main 门禁 | PASS：CI `46181280947`、CLI `46181280970`、Docker `46181280920`、systemd `46181280946`、Upgrade `46181281009` 均 success |
+| 最终候选与 preflight | PASS：candidate run `46182757331` attempt 1，12/12 jobs success；preflight `tagCreationAllowed=true`，报告 `artifacts/v0.1.18/release-gate.json` |
+| 自动 promoter | PASS：tag push 触发 run `46183757576`，5/5 jobs success；只提升已校验候选字节，未重建发布包、CLI 或镜像 |
+| GitHub Release | PASS：<https://github.com/alicia1030su/search-hub/releases/tag/v0.1.18>，`publishedAt=2026-11-28T20:02:19Z`，`draft=false`、`prerelease=false`，`/releases/latest=v0.1.18` |
+| Release 资产元数据 | PASS：9 个资产全部 `uploaded`；名称、大小与 digest 见下表 |
+| 最终 DR gate | PASS：R01–R38/A01–A12 共 50 项全 PASS，485 份证据；gate SHA256 `0ef781f4439aff5ce4459fe33bac1e2ee2442af056cc5d60246fc28a2d1ba7a8`，sums SHA256 `91a8de23fe5b5f30f17e00137d8571bf5fac9ccaad83f6f5a8912f6a9af308e8`，code fingerprint `391df2ea46ae30b0d33dbd2eb5020ca8e6af66878a855eec752d8e17f960d1ac` |
+| 资源证据 | PASS：`resource-evidence.json` 绑定 release SHA `3890dec1…`、8 份 raw、summary SHA256 `792fc179be7839c98b15ebac9959e7473dd9ef76a68515362bd13c6239dcf726`、sums SHA256 `fc3465e74d7e4793176d03a65026f2e6799341baa3738cbae33b804772a95e1a`；exact-SHA CI resource evidence job `141092191386` success |
+| 升级与回滚 | PASS：main Upgrade 工作流 `46181281009` 在 Windows/Ubuntu 的跨版本升级、fault injection 与 updater install/rollback 均 success；最终 DR gate 50 项全 PASS |
+| 候选 Provenance 与 promoter 校验 | PASS：SLSA predicate `https://slsa.dev/provenance/v1`；signer `release-candidate.yml@refs/heads/main`；source SHA `3890dec1f41f6e05ff74e6362cf594e889df59a2`；invocation `46182757331/attempts/1`；promoter 的候选字节与 attestation 验证 job PASS |
+| 独立资产下载与摘要复验 | PASS：完整下载 9 个资产后 `sha256sum -c SHA256SUMS` 8/8 OK；Release API 的 8 个内容资产 digest 与 `SHA256SUMS` 逐项一致 |
+| 独立发布后 attestation 复验 | PASS：9 个 Release 资产逐个 `gh attestation verify --repo alicia1030su/search-hub` PASS；GHCR 镜像 `oci://ghcr.io/alicia1030su/search-hub:v0.1.18` attestation 亦 PASS |
+| GHCR | PASS：`ghcr.io/alicia1030su/search-hub` 的 `0.1.18`、`v0.1.18`、`latest` 均指向 `sha256:bfe0e9f3bafbd12de55454364576ad53b0e18bae69a9e0131315ab96d49f180a`；本机独立复核三 tag raw manifest SHA256 均为 `bfe0e9f3…`；mediaType `application/vnd.oci.image.manifest.v1+json`；config `sha256:d53a88c993d7340de6161c2357caa47a57559dd39e1908ea0793596d9746b5a3`；平台 `linux/amd64` |
+| README 与发布文档 | PASS：tag 中 `README.md` / `README_EN.md` 均为 `v0.1.18 Stable`，包含真实 Release 链接与四张 v0.1.18 截图，无 `CAPTURE_REQUIRED` 占位 |
+| 真实质量结论 | BLOCKED：公开 Provider 冒烟重试均网络失败，且无同 origin 双实现 live ABBA 路由；按 PRD §9.1 记录 `INSUFFICIENT_EVIDENCE`，不宣称质量提升 |
+| 发布边界 | PASS：没有额外 Beta/RC；annotated tag 未移动；promoter 未重复构建或重新 attestation |
+
+### Release 资产
+
+| 资产 | 大小（bytes） | SHA256 |
+|---|---:|---|
+| `search-hub-v0.1.18-windows-x64.zip` | 76033717 | `sha256:9ce3d8c218a64e7d8054c9cc35d09243811f7db4b8cc208dc8e4ae1decca8efd` |
+| `search-hub-v0.1.18-linux-x64.tar.gz` | 51573149 | `sha256:e4c3f86639d94fe37d758851343bb621e2510a43b10b56575b114e434a7bf62e` |
+| `search-hub-v0.1.18-linux-arm64.tar.gz` | 51370382 | `sha256:4b0da759a3f4a0f21ada197b3f71baf3058c083be77f2e10ffe1079763684e9a` |
+| `shub-v0.1.18-windows-x64.zip` | 34783373 | `sha256:b15f81a02de7748deb32d11308a23b974f8b2fd8c0e0e948b151dc3940b3f03c` |
+| `shub-v0.1.18-linux-x64.tar.gz` | 42337505 | `sha256:85410461a82d92dee71b1961e097dde02cf3472f7cb81512678c770fa175d8e0` |
+| `shub-v0.1.18-linux-arm64.tar.gz` | 42256598 | `sha256:8db92038b6b0021ca1d0a025a085aff2ec183ae9f472cd12822f24191c0508bc` |
+| `shub-v0.1.18-node22.tar.gz` | 579685 | `sha256:a1e04932c85a3c2a26f8044504b4888d831582b4358d5ecd353801bfd92eefed` |
+| `resource-evidence.json` | 1300 | `sha256:ea493ef1c878292880525ec15b7aae6ea53f30a39fec203aa6af35fbec0591a6` |
+| `SHA256SUMS` | 778 | `sha256:dc563fd05f6451a28857499e6ad1ae4323af1d64797eefc81d68db42d5da771c` |
+
+### 未公开过程记录（不计入 Stable PASS）
+
+- PR #71 首次 Docker 验收因 `libzstd1` 的 HIGH 漏洞 `CVE-2026-124851` 失败；提交 `d8308f8` 显式升级到 Debian 修复版本后，Docker 11 项验收与 Trivy 0/0 门禁通过。
+- 首次 preflight 因本地 HEAD `d8308f8` 与待发布 merge commit `3890dec` 不一致而失败；切换到 exact SHA 后 preflight 通过，未绕过 README 或证据门禁。
+
 ## v0.1.17 Stable（2026-11-27）
 
 > 本节只记录已经执行并取得的最终事实。状态词使用 `PASS`、`FAIL`、`BLOCKED`、`NOT TESTED`、`NOT IMPLEMENTED`；未公开的过程失败单独保留，不计入 Stable PASS。
