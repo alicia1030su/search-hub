@@ -121,7 +121,7 @@ describe("WebReadService SQLite cache", () => {
     const fetch = fakeFetch();
     const service = new WebReadService({ cache, logger });
     const url = `https://example.com/?${parameter}=secret-canary`;
-    await expect(read(service, fetch, url)).rejects.toThrow(/not allowed/);
+    await expect(read(service, fetch, url)).rejects.toMatchObject({ code: "validation_error", status: 400, message: "Credential-bearing webpage URLs are not allowed" });
     expect(fetch).not.toHaveBeenCalled();
     expect(cache.totals().entries).toBe(0);
     expect(() => buildWebpageCacheKey({ url })).toThrow(/not allowed/);
@@ -291,6 +291,57 @@ describe("webpage singleflight", () => {
     await expect(second).rejects.toThrow("follower stopped");
     release();
     await expect(first).resolves.toMatchObject({ readStatus: "ok" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates leader cancellation without aborting the shared upstream", async () => {
+    const cache = cacheAt(() => Date.now());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let upstreamSignal: AbortSignal | undefined;
+    const fetch = vi.fn(async (_url: string, init?: { signal?: AbortSignal }) => {
+      upstreamSignal = init?.signal;
+      await gate;
+      return response();
+    }) as unknown as SafeFetch;
+    const service = new WebReadService({ cache, logger, singleFlight: new WebpageSingleFlight() });
+    const controller = new AbortController();
+    const first = service.read({ url: "https://example.com/start" }, { fetch, signal: controller.signal });
+    const second = read(service, fetch);
+    await Promise.resolve();
+    controller.abort(new Error("leader stopped"));
+    await expect(first).rejects.toThrow("leader stopped");
+    expect(upstreamSignal?.aborted).toBe(false);
+    release();
+    await expect(second).resolves.toMatchObject({ readStatus: "ok" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts the shared upstream only after every waiter has cancelled", async () => {
+    const cache = cacheAt(() => Date.now());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let upstreamSignal: AbortSignal | undefined;
+    const fetch = vi.fn(async (_url: string, init?: { signal?: AbortSignal }) => {
+      upstreamSignal = init?.signal;
+      await gate;
+      return response();
+    }) as unknown as SafeFetch;
+    const service = new WebReadService({ cache, logger, singleFlight: new WebpageSingleFlight() });
+    const firstController = new AbortController();
+    const secondController = new AbortController();
+    const first = service.read({ url: "https://example.com/start" }, { fetch, signal: firstController.signal });
+    const second = service.read({ url: "https://example.com/start" }, { fetch, signal: secondController.signal });
+    await Promise.resolve();
+    firstController.abort(new Error("first stopped"));
+    expect(upstreamSignal?.aborted).toBe(false);
+    secondController.abort(new Error("second stopped"));
+    expect(upstreamSignal?.aborted).toBe(true);
+    await expect(first).rejects.toThrow("first stopped");
+    await expect(second).rejects.toThrow("second stopped");
+    release();
+    await Promise.resolve();
+    expect(cache.totals().entries).toBe(0);
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 

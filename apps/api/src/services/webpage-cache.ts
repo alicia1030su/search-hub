@@ -27,7 +27,9 @@ export function normalizeWebpageCacheUrl(rawUrl: string): string {
   if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
     throw new TypeError("Webpage URL must use HTTP(S) without credentials");
   }
-  if (hasCredentialQuery(parsed)) throw new TypeError("Credential-bearing webpage URLs are not allowed");
+  if (hasCredentialQuery(parsed)) {
+    throw new SearchHubError("validation_error", "Credential-bearing webpage URLs are not allowed", { status: 400 });
+  }
   const normalized = normalizeUrl(rawUrl);
   if (!normalized) throw new TypeError("Webpage URL must use HTTP or HTTPS");
   return normalized;
@@ -38,8 +40,7 @@ function hasCredentialQuery(url: URL): boolean {
 }
 
 export function buildWebpageCacheKey(input: WebpageCacheKeyInput): string {
-  const url = new URL(normalizeWebpageCacheUrl(input.url));
-  if (hasCredentialQuery(url)) throw new TypeError("Credential-bearing webpage URLs are not cacheable");
+  const url = normalizeWebpageCacheUrl(input.url);
   const fingerprint = {
     cacheFormatVersion: WEBPAGE_CACHE_FORMAT_VERSION,
     url: url.toString(),
@@ -65,32 +66,65 @@ export function isCachedWebpageRead(value: unknown): value is WebpageReadResult 
     (result.publishedAt === null || typeof result.publishedAt === "string");
 }
 
+interface WebpageFlight {
+  promise: Promise<WebpageReadResult>;
+  controller: AbortController;
+  waiters: Set<symbol>;
+}
+
 /** In-flight coordination only; all cached content lives in SQLite. */
 export class WebpageSingleFlight {
-  private readonly flights = new Map<string, Promise<WebpageReadResult>>();
+  private readonly flights = new Map<string, WebpageFlight>();
 
   constructor(private readonly maxFlights = 256) {}
 
-  run(key: string, signal: AbortSignal | undefined, factory: () => Promise<WebpageReadResult>): Promise<WebpageReadResult> {
+  run(
+    key: string,
+    signal: AbortSignal | undefined,
+    factory: (upstreamSignal?: AbortSignal) => Promise<WebpageReadResult>,
+  ): Promise<WebpageReadResult> {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
     const existing = this.flights.get(key);
-    if (existing) return this.withSignal(existing, signal);
-    if (this.flights.size >= this.maxFlights) return factory();
-    const flight = factory();
+    if (existing) return this.addWaiter(existing, signal);
+    if (this.flights.size >= this.maxFlights) return factory(signal);
+    const flight: WebpageFlight = {
+      promise: Promise.resolve(null as unknown as WebpageReadResult),
+      controller: new AbortController(),
+      waiters: new Set(),
+    };
+    flight.promise = factory(flight.controller.signal);
     this.flights.set(key, flight);
-    void flight.finally(() => {
+    const cleanup = (): void => {
       if (this.flights.get(key) === flight) this.flights.delete(key);
-    }).catch(() => {});
-    return this.withSignal(flight, signal);
+    };
+    void flight.promise.then(cleanup, cleanup);
+    return this.addWaiter(flight, signal);
   }
 
-  private withSignal(promise: Promise<WebpageReadResult>, signal?: AbortSignal): Promise<WebpageReadResult> {
-    if (!signal) return promise;
+  private addWaiter(flight: WebpageFlight, signal?: AbortSignal): Promise<WebpageReadResult> {
     return new Promise((resolve, reject) => {
-      const onAbort = (): void => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-      signal.addEventListener("abort", onAbort, { once: true });
-      if (signal.aborted) onAbort();
-      void promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+      const waiter = Symbol("webpage-waiter");
+      flight.waiters.add(waiter);
+      let settled = false;
+      const finish = (): boolean => {
+        if (settled) return false;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        flight.waiters.delete(waiter);
+        return true;
+      };
+      const onAbort = (): void => {
+        if (!finish()) return;
+        reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        if (flight.waiters.size === 0) flight.controller.abort(signal?.reason);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      if (settled) return;
+      void flight.promise.then(
+        (result) => { if (finish()) resolve(result); },
+        (error: unknown) => { if (finish()) reject(error); },
+      );
     });
   }
 }
@@ -143,10 +177,10 @@ export class WebReadService {
         this.warn("webpage cache lookup failed", error);
       }
     }
-    return this.singleFlight.run(key ?? `uncached:${crypto.randomUUID()}`, context.signal, async () => {
+    return this.singleFlight.run(key ?? `uncached:${crypto.randomUUID()}`, context.signal, async (upstreamSignal) => {
       const result = await fetchWebpage(url, {
         fetch: context.fetch,
-        signal: context.signal,
+        signal: upstreamSignal,
         timeoutMs: input.timeoutMs,
         maxContentChars: input.maxContentChars,
         maxHtmlBytes: input.maxHtmlBytes,
